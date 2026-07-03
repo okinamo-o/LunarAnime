@@ -47,7 +47,7 @@ export default function Watch() {
           } else if (user) {
             try {
               const watchlist = await getWatchlist()
-              const item = watchlist.find(i => i.animeId === id)
+              const item = watchlist.find(i => i.animeId === (data.id || id))
               if (item?.lastSeason) {
                  setSeason(item.lastSeason)
                  if (item.lastEpisode) setEpisode(item.lastEpisode)
@@ -118,7 +118,7 @@ export default function Watch() {
             releaseDate: details.releaseDate || ''
           };
           
-          await updateWatchProgress(id, season, episode, metadata)
+          await updateWatchProgress(details.id || id, season, episode, metadata)
           
           // Update local watched list
           setWatchedEpisodes(prev => {

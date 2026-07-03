@@ -37,7 +37,8 @@ export default function MovieDetails() {
         if (user) {
           try {
             const wl = await getWatchlist()
-            setInWatchlist(wl.some(i => i.animeId.toString() === id.toString()))
+            const targetId = data?.id || id;
+            setInWatchlist(wl.some(i => i.animeId.toString() === targetId.toString() && i.isSaved))
           } catch (e) {
             console.warn('Could not load watchlist status', e)
           }
@@ -55,11 +56,11 @@ export default function MovieDetails() {
     if (!user) return
     try {
       if (inWatchlist) {
-        await removeFromWatchlist(id)
+        await removeFromWatchlist(details?.id || id)
         setInWatchlist(false)
       } else {
         await addToWatchlist({
-          animeId: id,
+          animeId: details?.id || id,
           mediaType: 'anime',
           title: details.title || details.name,
           posterPath: details.poster,

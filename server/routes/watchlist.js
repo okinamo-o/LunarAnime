@@ -8,7 +8,38 @@ const router = express.Router();
 router.get('/', protect, async (req, res) => {
   try {
     let watchlist = await Watchlist.findOne({ userId: req.user._id });
-    if (!watchlist) watchlist = { items: [] };
+    if (!watchlist) return res.json([]);
+    
+    // Self-healing: Deduplicate by title to fix older corrupted items with episode-slugs
+    let changed = false;
+    const uniqueItems = [];
+    const seenTitles = new Map();
+    
+    for (let i = watchlist.items.length - 1; i >= 0; i--) {
+      const it = watchlist.items[i];
+      const normTitle = (it.title || '').trim().toLowerCase();
+      
+      if (!seenTitles.has(normTitle)) {
+        seenTitles.set(normTitle, it);
+        uniqueItems.unshift(it);
+      } else {
+        // Merge watch history
+        const existing = seenTitles.get(normTitle);
+        const allEps = [...new Set([...(existing.watchedEpisodesList || []), ...(it.watchedEpisodesList || [])])].map(Number).sort((a,b)=>a-b);
+        existing.watchedEpisodesList = allEps;
+        if (it.lastEpisode && (!existing.lastEpisode || it.lastEpisode > existing.lastEpisode)) {
+            existing.lastEpisode = it.lastEpisode;
+        }
+        if (it.isSaved) existing.isSaved = true;
+        changed = true;
+      }
+    }
+    
+    if (changed) {
+      watchlist.items = uniqueItems;
+      await watchlist.save();
+    }
+
     res.json(watchlist.items);
   } catch (err) {
     res.status(500).json({ message: 'Server error', error: err.message });

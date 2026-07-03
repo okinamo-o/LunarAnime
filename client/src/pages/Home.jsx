@@ -41,7 +41,7 @@ export default function Home() {
       if (user) {
         try {
           const wl = await getWatchlist()
-          const ongoing = wl.filter(i => i.lastSeason || i.lastEpisode || !i.watched)
+          const ongoing = wl.filter(i => i.watchedEpisodesList && i.watchedEpisodesList.length > 0 && !i.watched)
             .map(i => ({
                  ...i,
                  id: i.animeId,
