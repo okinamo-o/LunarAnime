@@ -13,8 +13,8 @@ export default function EpisodeBrowser({ episodes, currentEpisode, watchedEpisod
   const ranges = useMemo(() => {
     if (!episodes || episodes.length === 0) return []
 
-    const minEp = episodes[0].episodeNumber
-    const maxEp = episodes[episodes.length - 1].episodeNumber
+    const minEp = Math.max(1, Math.floor(episodes[0].episodeNumber))
+    const maxEp = Math.ceil(episodes[episodes.length - 1].episodeNumber)
 
     // Calculate the start of the first range (floor to nearest CHUNK_SIZE boundary)
     const rangeStart = Math.floor((minEp - 1) / CHUNK_SIZE) * CHUNK_SIZE + 1
@@ -22,11 +22,12 @@ export default function EpisodeBrowser({ episodes, currentEpisode, watchedEpisod
 
     for (let start = rangeStart; start <= maxEp; start += CHUNK_SIZE) {
       const end = start + CHUNK_SIZE - 1
+      const lowBound = start === 1 ? 0 : start
       const rangeEps = episodes.filter(
-        ep => ep.episodeNumber >= start && ep.episodeNumber <= end
+        ep => ep.episodeNumber >= lowBound && ep.episodeNumber < end + 1
       )
       if (rangeEps.length > 0) {
-        chunks.push({ start, end: Math.min(end, maxEp), episodes: rangeEps })
+        chunks.push({ start: start === 1 && episodes[0].episodeNumber === 0 ? 0 : start, end: Math.min(end, maxEp), episodes: rangeEps })
       }
     }
 
@@ -107,9 +108,9 @@ export default function EpisodeBrowser({ episodes, currentEpisode, watchedEpisod
       {/* Episode Grid */}
       {currentRange && (
         <div className="ep-browser__grid">
-          {currentRange.episodes.map(ep => (
+          {currentRange.episodes.map((ep, idx) => (
             <button
-              key={ep.episodeNumber}
+              key={ep.id || `${ep.episodeNumber}-${idx}`}
               className={`ep-browser__ep-btn ${currentEpisode === ep.episodeNumber ? 'active' : ''} ${watchedEpisodes.includes(ep.episodeNumber) ? 'watched' : ''}`}
               onClick={() => onSelect(ep.episodeNumber)}
             >

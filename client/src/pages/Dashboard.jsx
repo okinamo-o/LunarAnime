@@ -3,7 +3,7 @@ import { useNavigate, Link } from 'react-router-dom'
 import { Trash2, Play, Tv } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { getWatchlist, removeFromWatchlist } from '../api/backend'
-import { getImageUrl } from '../api/animeClient'
+import { getImageUrl, handleImageError } from '../api/animeClient'
 import useSEO from '../hooks/useSEO'
 import './Dashboard.css'
 
@@ -116,15 +116,16 @@ export default function Dashboard() {
               className="watchlist-item glass"
               style={{ flexDirection: 'row-reverse' }}
             >
-              <Link to={`/anime/${item.animeId}`} className="watchlist-item__poster-link">
+              <Link to={`/anime/${encodeURIComponent(item.animeId)}`} className="watchlist-item__poster-link">
                 <img
                   src={getImageUrl(item.posterPath)}
                   alt={item.title}
                   className="watchlist-item__poster"
+                  onError={handleImageError}
                 />
               </Link>
               <div className="watchlist-item__info" style={{ textAlign: 'right' }}>
-                <Link to={`/anime/${item.animeId}`} className="watchlist-item__title">
+                <Link to={`/anime/${encodeURIComponent(item.animeId)}`} className="watchlist-item__title">
                   {item.title}
                 </Link>
                 <div className="watchlist-item__meta" style={{ justifyContent: 'flex-end' }}>
@@ -138,7 +139,7 @@ export default function Dashboard() {
               </div>
               <div className="watchlist-item__actions" style={{ flexDirection: 'row-reverse' }}>
                 <Link
-                  to={`/watch/anime/${item.animeId}${item.lastEpisode ? `?s=1&e=${item.lastEpisode}` : ''}`}
+                  to={`/watch/anime/${encodeURIComponent(item.animeId)}${item.lastEpisode ? `?s=${item.lastSeason || 1}&e=${item.lastEpisode}` : ''}`}
                   className="btn-primary watchlist-item__play"
                   title="متابعة المشاهدة"
                 >

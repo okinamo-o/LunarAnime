@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Search, User, LogOut, Moon, Menu, X, Bookmark } from 'lucide-react'
-import { searchMulti, getImageUrl } from '../api/animeClient'
+import { searchMulti, getImageUrl, handleImageError } from '../api/animeClient'
 import { useAuth } from '../context/AuthContext'
 import './Header.css'
 
@@ -57,7 +57,7 @@ export default function Header() {
   }, [searchQuery])
 
   const handleResultClick = (item) => {
-    navigate(`/anime/${item.id}`)
+    navigate(`/anime/${encodeURIComponent(item.id)}`)
     setSearchOpen(false)
     setSearchQuery('')
     setSearchResults([])
@@ -140,6 +140,7 @@ export default function Header() {
                           alt=""
                           className="header__search-result-img"
                           style={{ marginLeft: '12px', marginRight: 0 }}
+                          onError={handleImageError}
                         />
                         <div className="header__search-result-info">
                           <span className="header__search-result-title">

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { Play, ChevronLeft, ChevronRight } from 'lucide-react'
-import { getTrending, getImageUrl } from '../api/animeClient'
+import { getTrending, getImageUrl, handleImageError } from '../api/animeClient'
 import './Hero.css'
 
 export default function Hero({ items: propItems }) {
@@ -64,29 +64,36 @@ export default function Hero({ items: propItems }) {
   return (
     <section className="hero">
       <div className="hero__backdrop-wrapper">
-        {movies.map((m, i) => (
-          <div
-            key={m.id}
-            className={`hero__backdrop ${i === currentIndex ? 'hero__backdrop--active' : ''}`}
-          >
-            {/* Blurred background layer to fill the screen */}
-            <img
-              src={getImageUrl(m.poster)}
-              alt=""
-              className="hero__backdrop-img hero__backdrop-img--blur"
-              loading={i === 0 ? "eager" : "lazy"}
-              fetchpriority={i === 0 ? "high" : "auto"}
-            />
-            {/* Sharp foreground layer - 'zoomed out' relative to cover */}
-            <img
-              src={getImageUrl(m.poster)}
-              alt={m.title}
-              className="hero__backdrop-img hero__backdrop-img--main"
-              loading={i === 0 ? "eager" : "lazy"}
-              fetchpriority={i === 0 ? "high" : "auto"}
-            />
-          </div>
-        ))}
+        {movies.map((m, i) => {
+          const isActive = i === currentIndex
+          const isAdjacent = i === (currentIndex + 1) % movies.length || i === (currentIndex - 1 + movies.length) % movies.length
+          if (!isActive && !isAdjacent) return null
+          return (
+            <div
+              key={m.id}
+              className={`hero__backdrop ${isActive ? 'hero__backdrop--active' : ''}`}
+            >
+              {/* Blurred background layer to fill the screen */}
+              <img
+                src={getImageUrl(m.poster)}
+                alt=""
+                className="hero__backdrop-img hero__backdrop-img--blur"
+                loading={isActive ? "eager" : "lazy"}
+                fetchPriority={isActive ? "high" : "auto"}
+                onError={handleImageError}
+              />
+              {/* Sharp foreground layer - 'zoomed out' relative to cover */}
+              <img
+                src={getImageUrl(m.poster)}
+                alt={m.title}
+                className="hero__backdrop-img hero__backdrop-img--main"
+                loading={isActive ? "eager" : "lazy"}
+                fetchPriority={isActive ? "high" : "auto"}
+                onError={handleImageError}
+              />
+            </div>
+          )
+        })}
 
         <div className="hero__gradient hero__gradient--bottom" />
         <div className="hero__gradient hero__gradient--left" />
@@ -104,14 +111,14 @@ export default function Hero({ items: propItems }) {
 
           <div className="hero__actions" style={{ justifyContent: 'flex-end' }}>
             <Link
-              to={`/watch/anime/${movie.id}`}
+              to={`/watch/anime/${encodeURIComponent(movie.id)}`}
               className="btn-primary hero__play-btn"
               style={{ flexDirection: 'row-reverse', gap: '8px' }}
             >
               شاهد الآن <Play size={18} fill="white" />
             </Link>
             <Link
-              to={`/anime/${movie.id}`}
+              to={`/anime/${encodeURIComponent(movie.id)}`}
               className="btn-secondary"
             >
               التفاصيل

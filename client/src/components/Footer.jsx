@@ -20,7 +20,7 @@ export default function Footer() {
           <div className="footer__links-group" style={{ alignItems: 'flex-start' }}>
             <h4 className="footer__links-title">تصفح</h4>
             <Link to="/" className="footer__link">الرئيسية</Link>
-            <Link to="/" className="footer__link">الترند</Link>
+            <Link to="/search" className="footer__link">اكتشف الأنمي</Link>
           </div>
 
           <div className="footer__links-group" style={{ alignItems: 'flex-start' }}>

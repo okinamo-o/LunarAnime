@@ -47,9 +47,30 @@ function rewriteManifest(manifest, originalUrl, originalReferer, cookies = '') {
   });
 }
 
+const FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1a1a2e"/>
+      <stop offset="100%" stop-color="#0f0f1a"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#bg)"/>
+  <text x="200" y="290" fill="#6c6c8a" font-family="sans-serif" font-size="48" text-anchor="middle">🌙</text>
+  <text x="200" y="340" fill="#8e8ea8" font-family="sans-serif" font-size="18" text-anchor="middle">LunarAnime</text>
+</svg>`;
+
+const DEAD_IMAGE_HOSTS = ['animelek.top', 'animelek.me', 'animelek.com'];
+
+function sendFallbackImage(res) {
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  return res.status(200).send(FALLBACK_SVG);
+}
+
 // Support for Vercel-style ?action=... queries
 router.get('/', async (req, res, next) => {
-  const { action, q, id, episode, category, slug, page } = req.query;
+  const { action, q, id, episode, category, slug, page, url: targetUrl } = req.query;
   if (!action) return next();
 
   try {
@@ -63,30 +84,57 @@ router.get('/', async (req, res, next) => {
         result = await scrapers.fetchLatestEpisodes();
         break;
       case 'popular':
-        result = await scrapers.fetchPopular();
+        result = await scrapers.fetchPopular(Number(page) || 1);
         break;
       case 'search':
-        result = await scrapers.search(q);
+        result = await scrapers.search(q, Number(page) || 1);
         break;
       case 'details':
         result = await scrapers.getDetails(id);
         break;
+      case 'season-episodes':
+        result = await scrapers.fetchSeasonEpisodes(targetUrl || id, Number(page) || 1);
+        break;
       case 'discover':
-        result = await scrapers.discover(category, slug, page);
+        result = await scrapers.discover(category, slug, Number(page) || 1);
         break;
       case 'launcher':
         result = await scrapers.resolveLauncherStream({ id, episode });
         break;
-      case 'image':
-        if (!req.query.url) return res.status(400).json({ error: 'Missing url' });
-        if (!isValidUrl(req.query.url)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
-        const imgRes = await axios.get(req.query.url, { responseType: 'stream', headers: { 'User-Agent': 'Mozilla/5.0', 'Referer': 'https://shahiid-anime.net/' } });
-        res.setHeader('Content-Type', imgRes.headers['content-type'] || 'image/jpeg');
-        return imgRes.data.pipe(res);
+      case 'image': {
+        if (!targetUrl) return sendFallbackImage(res);
+        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
+        try {
+          const parsedHost = new URL(targetUrl).hostname.toLowerCase();
+          if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
+            return sendFallbackImage(res);
+          }
+          const imgRes = await axios.get(targetUrl, {
+            responseType: 'arraybuffer',
+            timeout: 8000,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+              'Referer': 'https://shahiid-anime.net/',
+              'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+            }
+          });
+          const contentType = imgRes.headers['content-type'] || '';
+          if (!contentType.startsWith('image/')) {
+            return sendFallbackImage(res);
+          }
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          return res.status(200).send(Buffer.from(imgRes.data));
+        } catch (imgErr) {
+          console.warn(`[Express Proxy] Image fallback for ${targetUrl}:`, imgErr.message);
+          return sendFallbackImage(res);
+        }
+      }
       case 'subtitle':
-        if (!req.query.url) return res.status(400).json({ error: 'Missing url' });
-        if (!isValidUrl(req.query.url)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
-        const subRes = await axios.get(req.query.url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        if (!targetUrl) return res.status(400).json({ error: 'Missing url' });
+        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
+        const subRes = await axios.get(targetUrl, { timeout: 10000, headers: { 'User-Agent': 'Mozilla/5.0' } });
         res.setHeader('Content-Type', 'text/vtt');
         return res.send(subRes.data);
       default:
@@ -260,30 +308,39 @@ router.get('/subtitle', async (req, res) => {
   }
 });
 
-// Image proxy to bypass anime4up hotlink protection
+// Image proxy to bypass hotlink protection
 router.get('/image', async (req, res) => {
   const imageUrl = req.query.url;
-  if (!imageUrl) return res.status(400).send('Missing url');
+  if (!imageUrl) return sendFallbackImage(res);
   if (!isValidUrl(imageUrl)) return res.status(403).send('Invalid or forbidden URL (SSRF Protection)');
 
   try {
+    const parsedHost = new URL(imageUrl).hostname.toLowerCase();
+    if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
+      return sendFallbackImage(res);
+    }
     const response = await axios.get(imageUrl, {
-      responseType: 'stream',
+      responseType: 'arraybuffer',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Referer': 'https://shahiid-anime.net/',
-        'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8'
+        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
       },
-      timeout: 10000
+      timeout: 8000
     });
 
-    res.setHeader('Content-Type', response.headers['content-type'] || 'image/jpeg');
+    const contentType = response.headers['content-type'] || '';
+    if (!contentType.startsWith('image/')) {
+      return sendFallbackImage(res);
+    }
+
+    res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('Access-Control-Allow-Origin', '*');
-    response.data.pipe(res);
+    return res.status(200).send(Buffer.from(response.data));
   } catch (err) {
-    console.error('[Image Proxy] Error:', err.message);
-    res.status(502).send('Image fetch failed');
+    console.warn('[Image Proxy] Fallback:', err.message);
+    return sendFallbackImage(res);
   }
 });
 

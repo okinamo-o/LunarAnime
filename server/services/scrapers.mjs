@@ -4,7 +4,7 @@ import { load } from 'cheerio';
 const BASE_URL = 'https://shahiid-anime.net';
 
 const DEFAULT_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
   'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
   'Referer': `${BASE_URL}/`,
@@ -14,8 +14,71 @@ const DEFAULT_HEADERS = {
 };
 
 const detailsCache = new Map();
+const popularCache = new Map();
 let _homeCache = { data: null, timestamp: 0 };
 const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+
+// ==========================================
+// HELPERS
+// ==========================================
+function safeDecode(str) {
+  if (!str) return '';
+  try {
+    return decodeURIComponent(String(str));
+  } catch {
+    return String(str);
+  }
+}
+
+function encodeSlug(slug) {
+  return encodeURIComponent(safeDecode(slug));
+}
+
+function upgradePoster(img) {
+  if (!img) return null;
+  return img
+    .replace(/\?resize=\d+%2C\d+&ssl=1/, '?ssl=1')
+    .replace(/-\d+x\d+(\.(?:jpg|jpeg|png|webp))(\?.*)?$/i, '$1$2');
+}
+
+function cleanTitle(raw) {
+  if (!raw) return '';
+  const cleaned = raw
+    .replace(/^مشاهدة\s+وتحميل\s+/g, '')
+    .replace(/\s*مترجم[ةه]?\s*/g, ' ')
+    .replace(/\s*مدبلج[ةه]?\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || raw.trim();
+}
+
+function normalizeEmbedUrl(src) {
+  if (!src || typeof src !== 'string') return null;
+  let url = src.trim();
+  if (url.startsWith('//')) url = `https:${url}`;
+  if (!url.startsWith('http://') && !url.startsWith('https://')) return null;
+  if (/facebook\.com|twitter\.com|challenges\.cloudflare|google-analytics|doubleclick/i.test(url)) return null;
+  return url;
+}
+
+function extractEpisodeNumber(text, slug, fallbackNum) {
+  const decodedSlug = safeDecode(slug);
+  const textMatch = (text || '').match(/الحلقة\s*(\d+(?:\.\d+)?)/);
+  if (textMatch) return parseFloat(textMatch[1]);
+
+  const slugEpMatch = decodedSlug.match(/(?:ep-?|الحلقة-?)(\d+(?:-\d+)?)/i);
+  if (slugEpMatch) {
+    // Handle e.g. "1128-5" -> 1128.5
+    const normalized = slugEpMatch[1].replace('-', '.');
+    const parsed = parseFloat(normalized);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+
+  const trailingMatch = (text || '').match(/(\d+(?:\.\d+)?)\s*(?:مترجمة|مدبلجة|الأخيرة|والأخيرة|$)/);
+  if (trailingMatch) return parseFloat(trailingMatch[1]);
+
+  return fallbackNum;
+}
 
 // ==========================================
 // CARD PARSER (.one-poster grid items)
@@ -28,45 +91,38 @@ function parseCardGrid(html, filterType = null) {
   $('.one-poster').each((i, el) => {
     const linkEl = $(el).find('a').first();
     const link = linkEl.attr('href') || '';
-    const title = $(el).find('h2 a, h3 a').first().text().trim();
+    const title = $(el).find('h2 a, h3 a').first().text().trim() || $(el).find('h2, h3').first().text().trim();
     if (!title || !link) return;
 
-    // Extract image
-    let img = $(el).find('img.wp-post-image').attr('src') || $(el).find('img').first().attr('src') || '';
-    // Remove resize params to get full image
-    img = img.replace(/\?resize=\d+%2C\d+&ssl=1/, '?ssl=1');
+    const rawImg = $(el).find('img.wp-post-image').attr('src') || $(el).find('img').first().attr('src') || '';
+    const img = upgradePoster(rawImg);
 
-    // Type badge (TV, Movie, OVA, etc.)
-    const type = $(el).find('.poster-type').text().trim() || '';
-    // Rating
+    const animeType = $(el).find('.poster-type').text().trim() || '';
     const ratingText = $(el).find('.rated-poster').text().trim().replace(/[^\d.]/g, '');
     const rating = ratingText ? parseFloat(ratingText) : null;
 
-    // Extract slug from URL
-    // URLs: /series/slug/, /seasons/slug/, /episodes/slug/, /anime/slug/
-    const urlMatch = link.match(/\/(series|seasons|episodes|anime|seriesDubbed|seasonsDubbed)\/([^/]+)\/?$/);
+    // URLs: /series/slug/, /seasons/slug/, /episodes/slug/, /episodesDubbed/slug/, /anime/slug/
+    const urlMatch = link.match(/\/(series|seasons|episodes|episodesDubbed|anime|seriesDubbed|seasonsDubbed)\/([^/]+)\/?$/);
     if (!urlMatch) return;
 
-    const category = urlMatch[1]; // series, seasons, episodes, anime
-    const slug = urlMatch[2];
+    const category = urlMatch[1];
+    const slug = safeDecode(urlMatch[2]);
 
-    // Filter by type if specified
     if (filterType === 'episodes' && category !== 'episodes') return;
     if (filterType === 'series' && !['series', 'seriesDubbed'].includes(category)) return;
 
-    // Deduplicate by slug
     if (seen.has(slug)) return;
     seen.add(slug);
 
-    // Determine the ID to use for our app (always the slug)
     results.push({
       id: slug,
-      title: title.replace(/\s*مترجم\w*\s*/g, '').replace(/\s*مدبلج\w*\s*/g, '').trim() || title,
-      poster: img || null,
+      title: cleanTitle(title),
+      poster: img,
       type: 'anime',
-      releaseDate: type || (category === 'episodes' ? 'Episode' : 'Anime'),
+      animeType: animeType || (category === 'anime' ? 'Movie' : ''),
+      releaseDate: animeType || (category === 'episodes' ? 'حلقة جديدة' : 'أنمي'),
       rating,
-      _category: category, // internal: used to distinguish series/season/episode
+      _category: category,
       _url: link,
     });
   });
@@ -74,8 +130,54 @@ function parseCardGrid(html, filterType = null) {
   return results;
 }
 
+function parseHomeSlider(html) {
+  const $ = load(html);
+  const subtitled = [];
+  const dubbed = [];
+  const seen = new Set();
+
+  $('.cntn-poster-caros').each((i, el) => {
+    const outer = $(el).parent();
+    const link = outer.attr('href') || outer.find('a').first().attr('href') || '';
+    const title = $(el).find('h2, h3').first().text().trim();
+    if (!link || !title) return;
+
+    const urlMatch = link.match(/\/(series|seasons|anime|seriesDubbed|seasonsDubbed)\/([^/]+)\/?$/);
+    if (!urlMatch) return;
+
+    const category = urlMatch[1];
+    const slug = safeDecode(urlMatch[2]);
+    if (seen.has(slug)) return;
+    seen.add(slug);
+
+    const rawImg = outer.find('img').first().attr('src') || $(el).find('img').first().attr('src') || '';
+    const img = upgradePoster(rawImg);
+    const animeType = $(el).find('.poster-type, span').first().text().trim() || 'TV';
+
+    const item = {
+      id: slug,
+      title: cleanTitle(title),
+      poster: img,
+      type: 'anime',
+      animeType,
+      releaseDate: animeType,
+      rating: null,
+      _category: category,
+      _url: link,
+    };
+
+    if (category.includes('Dubbed')) {
+      dubbed.push(item);
+    } else {
+      subtitled.push(item);
+    }
+  });
+
+  return [...subtitled, ...dubbed];
+}
+
 // ==========================================
-// HOME PAGE SECTIONS
+// HOME PAGE CACHE
 // ==========================================
 async function _fetchHomePage() {
   const now = Date.now();
@@ -83,9 +185,12 @@ async function _fetchHomePage() {
     return _homeCache.data;
   }
   const { data } = await axios.get(BASE_URL, { headers: DEFAULT_HEADERS, timeout: 15000 });
-  const results = parseCardGrid(data);
-  _homeCache = { data: results, timestamp: now };
-  return results;
+  const parsed = {
+    slider: parseHomeSlider(data),
+    cards: parseCardGrid(data),
+  };
+  _homeCache = { data: parsed, timestamp: now };
+  return parsed;
 }
 
 // ==========================================
@@ -93,9 +198,25 @@ async function _fetchHomePage() {
 // ==========================================
 export async function fetchTrending() {
   try {
-    const results = await _fetchHomePage();
-    // Return the first batch of items (latest episodes section)
-    return results.slice(0, 15);
+    const { slider, cards } = await _fetchHomePage();
+    const seen = new Set();
+    const combined = [];
+
+    // Featured slider first (actual trending series/seasons), then homepage series & anime movies
+    const sources = [
+      ...slider,
+      ...cards.filter(c => ['series', 'seasons', 'anime'].includes(c._category)),
+    ];
+
+    for (const item of sources) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        combined.push(item);
+      }
+      if (combined.length >= 16) break;
+    }
+
+    return combined.length > 0 ? combined : cards.slice(0, 15);
   } catch (err) {
     console.error('Trending Error:', err.message);
     throw err;
@@ -103,16 +224,37 @@ export async function fetchTrending() {
 }
 
 // ==========================================
-// PUBLIC API: fetchPopular
+// PUBLIC API: fetchPopular (paginated /series/)
 // ==========================================
-export async function fetchPopular() {
+export async function fetchPopular(page = 1) {
+  const pageNum = Math.max(1, Number(page) || 1);
+  const now = Date.now();
+  if (popularCache.has(pageNum)) {
+    const cached = popularCache.get(pageNum);
+    if (now - cached.timestamp < CACHE_TTL) return cached.data;
+  }
+
   try {
-    const results = await _fetchHomePage();
-    // Return a different slice (anime/series items after the first batch)
-    if (results.length > 15) return results.slice(15, 30);
+    const url = pageNum > 1 ? `${BASE_URL}/series/page/${pageNum}/` : `${BASE_URL}/series/`;
+    const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
+    const results = parseCardGrid(data);
+    popularCache.set(pageNum, { data: results, timestamp: now });
     return results;
   } catch (err) {
+    if (err.response?.status === 404 && pageNum > 1) {
+      return [];
+    }
     console.error('Popular Error:', err.message);
+    // Fallback to homepage series if /series/ fails
+    if (pageNum === 1) {
+      try {
+        const { cards } = await _fetchHomePage();
+        const series = cards.filter(c => ['series', 'anime'].includes(c._category));
+        return series.length > 0 ? series : cards.slice(0, 15);
+      } catch {
+        // rethrow original
+      }
+    }
     throw err;
   }
 }
@@ -122,10 +264,9 @@ export async function fetchPopular() {
 // ==========================================
 export async function fetchLatestEpisodes() {
   try {
-    const results = await _fetchHomePage();
-    // Filter for episode-type items
-    const eps = results.filter(r => r._category === 'episodes');
-    return eps.length > 0 ? eps.slice(0, 15) : results.slice(0, 15);
+    const { cards } = await _fetchHomePage();
+    const eps = cards.filter(r => r._category === 'episodes');
+    return eps.length > 0 ? eps.slice(0, 24) : cards.slice(0, 15);
   } catch (err) {
     console.error('Latest Episodes Error:', err.message);
     throw err;
@@ -133,118 +274,301 @@ export async function fetchLatestEpisodes() {
 }
 
 // ==========================================
-// PUBLIC API: search
+// PUBLIC API: search (paginated)
 // ==========================================
-export async function search(query) {
+export async function search(query, page = 1) {
+  if (!query || !String(query).trim()) return [];
+  const pageNum = Math.max(1, Number(page) || 1);
   try {
-    const url = `${BASE_URL}/?s=${encodeURIComponent(query)}`;
+    const url = pageNum > 1
+      ? `${BASE_URL}/page/${pageNum}/?s=${encodeURIComponent(query)}`
+      : `${BASE_URL}/?s=${encodeURIComponent(query)}`;
     const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
     return parseCardGrid(data);
   } catch (err) {
+    if (err.response?.status === 404 && pageNum > 1) return [];
     console.error('Search Error:', err.message);
     throw err;
   }
 }
 
 // ==========================================
-// PUBLIC API: discover
+// PUBLIC API: discover (by /series-cats/ genre)
 // ==========================================
 export async function discover(category, slugString, page = 1) {
+  if (!slugString) return [];
+  const pageNum = Math.max(1, Number(page) || 1);
   try {
-    let url = `${BASE_URL}/genre/${slugString}/`;
-    if (page > 1) url += `page/${page}/`;
+    const cleanSlug = encodeURIComponent(safeDecode(slugString));
+    let url = `${BASE_URL}/series-cats/${cleanSlug}/`;
+    if (pageNum > 1) url += `page/${pageNum}/`;
     const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
     return parseCardGrid(data);
   } catch (err) {
+    if (err.response?.status === 404) return [];
     console.error('Discover Error:', err.message);
     throw err;
   }
 }
 
 // ==========================================
+// SEASON EPISODE EXTRACTION & PAGINATION (?epp=)
+// ==========================================
+function parseEpisodesFromPage(html) {
+  const $ = load(html);
+  const episodes = [];
+  const seen = new Set();
+
+  $('a').each((i, el) => {
+    const href = $(el).attr('href') || '';
+    const epMatch = href.match(/\/(episodes|episodesDubbed)\/([^/]+)\/?$/);
+    if (!epMatch) return;
+
+    const text = $(el).text().trim();
+    if (text.length <= 3 || text === 'مشاهدة الحلقة') return;
+
+    const epSlug = safeDecode(epMatch[2]);
+    if (seen.has(epSlug)) return;
+    seen.add(epSlug);
+
+    const epNum = extractEpisodeNumber(text, epSlug, episodes.length + 1);
+    episodes.push({
+      episodeNumber: epNum,
+      id: epSlug,
+      title: text,
+      url: href,
+      isDubbed: epMatch[1] === 'episodesDubbed',
+    });
+  });
+
+  // Detect ?epp= pagination
+  let maxListedPage = 1;
+  let hasNextPage = false;
+  $('a[href*="epp="]').each((i, el) => {
+    const href = $(el).attr('href') || '';
+    const cls = $(el).attr('class') || '';
+    const m = href.match(/[?&]epp=(\d+)/);
+    if (m) {
+      const p = parseInt(m[1], 10);
+      if (p > maxListedPage) maxListedPage = p;
+    }
+    if (cls.includes('next-page') || $(el).text().trim() === '›') {
+      hasNextPage = true;
+    }
+  });
+
+  return { episodes, maxListedPage, hasNextPage };
+}
+
+async function fetchSeasonWithPagination(seasonUrl, initialHtml = null, maxAutoPages = 5) {
+  const cleanSeasonUrl = seasonUrl.split('?')[0];
+  let html = initialHtml;
+  if (!html) {
+    const resp = await axios.get(cleanSeasonUrl, { headers: DEFAULT_HEADERS, timeout: 15000 });
+    html = resp.data;
+  }
+
+  const page1 = parseEpisodesFromPage(html);
+  const allEps = [...page1.episodes];
+  const seenIds = new Set(allEps.map(e => e.id));
+
+  let hasMoreEpisodes = false;
+  let nextEppPage = null;
+
+  if (page1.hasNextPage || page1.maxListedPage > 1) {
+    const pagesToFetch = [];
+    const upperBound = page1.hasNextPage
+      ? Math.max(page1.maxListedPage, maxAutoPages)
+      : page1.maxListedPage;
+    const targetEnd = Math.min(upperBound, maxAutoPages);
+
+    for (let p = 2; p <= targetEnd; p++) {
+      pagesToFetch.push(p);
+    }
+
+    if (pagesToFetch.length > 0) {
+      const results = await Promise.allSettled(
+        pagesToFetch.map(p =>
+          axios.get(`${cleanSeasonUrl}?epp=${p}`, { headers: DEFAULT_HEADERS, timeout: 12000 })
+            .then(r => ({ page: p, parsed: parseEpisodesFromPage(r.data) }))
+        )
+      );
+
+      let lastSuccessful = null;
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value.parsed.episodes.length > 0) {
+          lastSuccessful = res.value;
+          for (const ep of res.value.parsed.episodes) {
+            if (!seenIds.has(ep.id)) {
+              seenIds.add(ep.id);
+              allEps.push(ep);
+            }
+          }
+        }
+      }
+
+      if (lastSuccessful && lastSuccessful.parsed.hasNextPage) {
+        hasMoreEpisodes = true;
+        nextEppPage = lastSuccessful.page + 1;
+      }
+    }
+  }
+
+  allEps.sort((a, b) => a.episodeNumber - b.episodeNumber);
+  return {
+    episodes: allEps,
+    hasMoreEpisodes,
+    nextEppPage,
+    seasonUrl: cleanSeasonUrl,
+  };
+}
+
+// ==========================================
+// PUBLIC API: fetchSeasonEpisodes (load extra ?epp= pages on demand)
+// ==========================================
+export async function fetchSeasonEpisodes(seasonUrl, startPage = 1) {
+  if (!seasonUrl || typeof seasonUrl !== 'string' || !seasonUrl.startsWith(BASE_URL)) {
+    throw new Error('Invalid season URL');
+  }
+  const cleanUrl = seasonUrl.split('?')[0];
+  const start = Math.max(1, Number(startPage) || 1);
+  // Fetch up to 3 pages (60 episodes) per load-more click in parallel
+  const pages = [start, start + 1, start + 2];
+  const results = await Promise.allSettled(
+    pages.map(p =>
+      axios.get(p > 1 ? `${cleanUrl}?epp=${p}` : cleanUrl, { headers: DEFAULT_HEADERS, timeout: 12000 })
+        .then(r => ({ page: p, parsed: parseEpisodesFromPage(r.data) }))
+    )
+  );
+
+  const episodes = [];
+  const seen = new Set();
+  let lastSuccessful = null;
+
+  for (const res of results) {
+    if (res.status === 'fulfilled' && res.value.parsed.episodes.length > 0) {
+      lastSuccessful = res.value;
+      for (const ep of res.value.parsed.episodes) {
+        if (!seen.has(ep.id)) {
+          seen.add(ep.id);
+          episodes.push(ep);
+        }
+      }
+    }
+  }
+
+  episodes.sort((a, b) => a.episodeNumber - b.episodeNumber);
+  return {
+    episodes,
+    hasMoreEpisodes: Boolean(lastSuccessful?.parsed?.hasNextPage),
+    nextEppPage: lastSuccessful?.parsed?.hasNextPage ? lastSuccessful.page + 1 : null,
+  };
+}
+
+// ==========================================
 // PUBLIC API: getDetails
 // ==========================================
-export async function getDetails(slug) {
-  if (detailsCache.has(slug)) {
-    const cached = detailsCache.get(slug);
+export async function getDetails(slug, _depth = 0) {
+  const cleanSlug = safeDecode(slug);
+  if (detailsCache.has(cleanSlug)) {
+    const cached = detailsCache.get(cleanSlug);
     if (Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
   }
 
   try {
-    // Try /series/ first (main anime page), then /seasons/ (individual season), then /anime/ (movie)
-    let data, detailUrl;
-    let isEpisodePage = false;
-    for (const prefix of ['series', 'seasons', 'anime', 'seriesDubbed', 'seasonsDubbed', 'episodes']) {
+    const encodedSlug = encodeURIComponent(cleanSlug);
+    let data = null;
+    let detailUrl = '';
+    let matchedPrefix = '';
+
+    for (const prefix of ['series', 'seasons', 'anime', 'seriesDubbed', 'seasonsDubbed', 'episodes', 'episodesDubbed']) {
       try {
-        detailUrl = `${BASE_URL}/${prefix}/${slug}/`;
+        detailUrl = `${BASE_URL}/${prefix}/${encodedSlug}/`;
         const resp = await axios.get(detailUrl, { headers: DEFAULT_HEADERS, timeout: 15000 });
         data = resp.data;
-        if (prefix === 'episodes') {
-          isEpisodePage = true;
-        }
+        matchedPrefix = prefix;
         break;
       } catch (e) {
         if (e.response?.status !== 404) throw e;
       }
     }
+
     if (!data) {
       // Slug didn't match any direct URL — fall back to searching shahiid
-      // Convert slug to search keywords: "re-zero-kara-hajimeru" → "re zero kara hajimeru"
-      const searchTerms = decodeURIComponent(slug)
-        .replace(/-/g, ' ')
-        .replace(/%[0-9a-f]{2}/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .split(' ')
-        .filter(w => w.length > 2) // drop tiny words
-        .slice(0, 4) // limit to 4 words for better results
-        .join(' ');
-      
-      if (searchTerms.length > 3) {
-        try {
-          const searchUrl = `${BASE_URL}/?s=${encodeURIComponent(searchTerms)}`;
-          const { data: searchHtml } = await axios.get(searchUrl, { headers: DEFAULT_HEADERS, timeout: 15000 });
-          const searchResults = parseCardGrid(searchHtml);
-          // Prefer: series > seasons > anime (subtitled) > dubbed versions
-          const bestResult = searchResults.find(r => r._category === 'series') ||
-                             searchResults.find(r => r._category === 'seasons') ||
-                             searchResults.find(r => r._category === 'anime') ||
-                             searchResults.find(r => ['seriesDubbed', 'seasonsDubbed'].includes(r._category)) ||
-                             searchResults[0];
-          
-          if (bestResult && bestResult.id !== slug) {
-            // Recurse with the correct slug from search results
-            return getDetails(bestResult.id);
+      if (_depth < 2) {
+        const searchTerms = cleanSlug
+          .replace(/-/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .split(' ')
+          .filter(w => w.length > 2)
+          .slice(0, 4)
+          .join(' ');
+
+        if (searchTerms.length > 2) {
+          try {
+            const searchResults = await search(searchTerms, 1);
+            const bestResult = searchResults.find(r => r._category === 'series') ||
+                               searchResults.find(r => r._category === 'seasons') ||
+                               searchResults.find(r => r._category === 'anime') ||
+                               searchResults.find(r => ['seriesDubbed', 'seasonsDubbed'].includes(r._category)) ||
+                               searchResults[0];
+
+            if (bestResult && bestResult.id !== cleanSlug) {
+              return getDetails(bestResult.id, _depth + 1);
+            }
+          } catch (searchErr) {
+            console.error('Search fallback failed:', searchErr.message);
           }
-        } catch (searchErr) {
-          console.error('Search fallback failed:', searchErr.message);
         }
       }
       throw new Error('Anime not found');
     }
 
-    if (isEpisodePage) {
+    // If we landed on an episode page, resolve its parent season/series and retain requestedEpisode
+    if (matchedPrefix === 'episodes' || matchedPrefix === 'episodesDubbed') {
       const $ep = load(data);
-      // Collect ALL candidate parent links, then pick the first with a valid slug
+      const epHeading = $ep('h1').first().text().trim();
       const candidateLinks = [];
+
       $ep('a').each((i, el) => {
         const href = $ep(el).attr('href') || '';
-        // Must contain a category path segment and NOT be a bare category listing
         const match = href.match(/\/(series|seasons|anime|seriesDubbed|seasonsDubbed)\/([^/]+)\/?$/);
         if (match && match[2] && !href.includes('series_years') && !href.includes('myanimelist')) {
-          candidateLinks.push({ href, category: match[1], slug: match[2] });
+          candidateLinks.push({ href, category: match[1], slug: safeDecode(match[2]) });
         }
       });
-      
-      if (candidateLinks.length > 0) {
-        // Prefer /seasons/ links (direct parent), then /series/
-        const preferred = candidateLinks.find(c => c.category === 'seasons') ||
-                          candidateLinks.find(c => c.category === 'series') ||
-                          candidateLinks[0];
-        const parentDetails = await getDetails(preferred.slug);
-        const epNumMatch = slug.match(/ep-?(\d+)/i) || slug.match(/%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-?(\d+)/i);
-        if (epNumMatch) {
-          parentDetails.requestedEpisode = parseInt(epNumMatch[1], 10);
+
+      if (candidateLinks.length > 0 && _depth < 2) {
+        const isDubbed = matchedPrefix === 'episodesDubbed';
+        const preferred = (isDubbed
+          ? (candidateLinks.find(c => c.category === 'seasonsDubbed') || candidateLinks.find(c => c.category === 'seriesDubbed'))
+          : (candidateLinks.find(c => c.category === 'seasons') || candidateLinks.find(c => c.category === 'series')))
+          || candidateLinks.find(c => c.category === 'seasons')
+          || candidateLinks.find(c => c.category === 'series')
+          || candidateLinks[0];
+
+        const parentDetails = { ...(await getDetails(preferred.slug, _depth + 1)) };
+        const reqEpNum = extractEpisodeNumber(epHeading, cleanSlug, null);
+
+        if (reqEpNum) {
+          parentDetails.requestedEpisode = reqEpNum;
+          parentDetails.requestedEpisodeSlug = cleanSlug;
+
+          // Ensure requested episode exists in season 1 episodes even for long-running anime (e.g. One Piece ep 1150)
+          if (parentDetails.seasons && parentDetails.seasons.length > 0) {
+            const s0 = parentDetails.seasons[0];
+            if (!s0.episodes.some(e => e.episodeNumber === reqEpNum)) {
+              parentDetails.seasons = [
+                {
+                  ...s0,
+                  episodes: [...s0.episodes, { episodeNumber: reqEpNum, id: cleanSlug, url: detailUrl, isDubbed }]
+                    .sort((a, b) => a.episodeNumber - b.episodeNumber),
+                },
+                ...parentDetails.seasons.slice(1),
+              ];
+            }
+          }
         }
         return parentDetails;
       }
@@ -254,168 +578,169 @@ export async function getDetails(slug) {
     const $ = load(data);
 
     // Title
-    const title = $('h1').first().text().trim().replace(/\s*مترجم\w*\s*/g, '').replace(/\s*مدبلج\w*\s*/g, '').trim();
+    const rawTitle = $('h1').first().text().trim();
+    const title = cleanTitle(rawTitle);
 
-    // Poster - get the anime's own poster (not the first card poster)
-    // The series page has its own poster in a specific structure
-    let poster = '';
-    $('img.wp-post-image').each((i, el) => {
-      const alt = $(el).attr('alt') || '';
-      const src = $(el).attr('src') || '';
-      if (alt.toLowerCase().includes(slug.split('-')[0]) || i === 1) {
-        poster = src.replace(/\?resize=\d+%2C\d+&ssl=1/, '?ssl=1');
-      }
-    });
-    if (!poster) {
-      poster = $('img.wp-post-image').eq(1).attr('src') || $('img.wp-post-image').first().attr('src') || '';
-      poster = poster.replace(/\?resize=\d+%2C\d+&ssl=1/, '?ssl=1');
+    // Poster (prefer single-movie header image, upgraded to full resolution)
+    let rawPoster = $('.head-single-movie img.wp-post-image').first().attr('src')
+      || $('.head-single-movie img').first().attr('src')
+      || '';
+    if (!rawPoster) {
+      $('img.wp-post-image').each((i, el) => {
+        if (rawPoster) return;
+        const alt = ($(el).attr('alt') || '').toLowerCase();
+        const src = $(el).attr('src') || '';
+        if (alt.includes(cleanSlug.split('-')[0].toLowerCase()) || i === 0) {
+          rawPoster = src;
+        }
+      });
     }
+    if (!rawPoster) {
+      rawPoster = $('img.wp-post-image').first().attr('src') || '';
+    }
+    const poster = upgradePoster(rawPoster);
 
     // Info fields
-    let overview = '';
     const info = {};
-    $('span').each((i, el) => {
+    $('span, li').each((i, el) => {
       const text = $(el).text().trim();
+      if (text.length > 80) return;
       if (text.includes('النوع :')) info.type = text.split(':').pop().trim();
       if (text.includes('السنة :')) info.year = text.split(':').pop().trim();
       if (text.includes('الاستوديو:')) info.studio = text.split(':').pop().trim();
       if (text.includes('حالة')) info.status = text.split(':').pop().trim();
       if (text.includes('الدولة')) info.country = text.split(':').pop().trim();
     });
+    if (!info.year) info.year = $('a[href*="/series_years/"]').first().text().trim() || undefined;
+    if (!info.type) info.type = $('a[href*="/content-type/"]').first().text().trim() || undefined;
+    if (!info.studio) {
+      const studios = $('a[href*="/studio/"]').map((i, el) => $(el).text().trim()).get().filter(Boolean);
+      if (studios.length) info.studio = studios.join('، ');
+    }
 
-    // Synopsis from meta description or page content
-    const metaDesc = $('meta[name="description"]').attr('content') || '';
-    overview = metaDesc || `${title} - ${info.type || 'أنمي'} ${info.year || ''}`.trim();
+    // Real Arabic story / synopsis from .head-s-story
+    let overview = $('.head-s-story').first().text().replace(/\s+/g, ' ').trim();
+    if (!overview || overview.length < 15) {
+      overview = $('meta[name="description"]').attr('content')?.trim() || '';
+    }
+    if (!overview) {
+      overview = `${title}${info.type ? ` - ${info.type}` : ''}${info.year ? ` (${info.year})` : ''}`.trim();
+    }
 
-    // Genres
+    // Genres from /series-cats/
     const genres = [];
-    $('a[href*="/genre/"]').each((i, el) => {
+    $('a[href*="/series-cats/"], a[href*="/genre/"]').each((i, el) => {
       const g = $(el).text().trim();
       if (g && !genres.includes(g) && g.length > 1) genres.push(g);
     });
 
-    // Episodes - on a series page, we might have seasons listed as .one-poster cards
-    // On a seasons page, episodes are listed as links
+    // Check for season cards (on /series/ pages) and direct episode links (on /seasons/ pages)
     const seasons = [];
-    const episodeLinks = [];
     const seasonCards = [];
-
-    // Check for season cards (series page -> has .one-poster linking to /seasons/)
     $('.one-poster').each((i, el) => {
       const cardLink = $(el).find('a').first().attr('href') || '';
       if (cardLink.includes('/seasons/') || cardLink.includes('/seasonsDubbed/')) {
-        const cardTitle = $(el).find('h2 a, h3 a').first().text().trim();
-        seasonCards.push({ url: cardLink, title: cardTitle });
-      }
-    });
-
-    // Check for direct episode links (seasons page)
-    $('a').each((i, el) => {
-      const href = $(el).attr('href') || '';
-      if (href.includes('/episodes/') && href !== `${BASE_URL}/episodes/`) {
-        const text = $(el).text().trim();
-        if (text.length > 5 && !text.includes('مشاهدة الحلقة')) {
-          const epMatch = href.match(/\/episodes\/([^/]+)\/?$/);
-          if (epMatch && !episodeLinks.find(e => e.slug === epMatch[1])) {
-            // Extract episode number from text
-            let epNum = null;
-            const numMatch = text.match(/الحلقة\s*(\d+)/);
-            if (numMatch) epNum = parseInt(numMatch[1], 10);
-            if (!epNum) {
-              const trailingMatch = text.match(/(\d+)\s*(?:مترجمة|مدبلجة|$)/);
-              if (trailingMatch) epNum = parseInt(trailingMatch[1], 10);
-            }
-            if (!epNum) {
-              const slugNum = epMatch[1].match(/ep-?(\d+)/);
-              if (slugNum) epNum = parseInt(slugNum[1], 10);
-            }
-            episodeLinks.push({
-              slug: epMatch[1],
-              episodeNumber: epNum || (episodeLinks.length + 1),
-              title: text,
-              url: href,
-            });
-          }
+        const cardTitle = cleanTitle($(el).find('h2 a, h3 a').first().text().trim() || $(el).find('h2, h3').first().text().trim());
+        if (!seasonCards.some(sc => sc.url === cardLink)) {
+          seasonCards.push({ url: cardLink, title: cardTitle });
         }
       }
     });
 
-    if (episodeLinks.length > 0) {
-      // We're on a seasons page with episode links
-      episodeLinks.sort((a, b) => a.episodeNumber - b.episodeNumber);
+    const directPageParsed = parseEpisodesFromPage(data);
+    let isMovie = false;
+
+    if (directPageParsed.episodes.length > 0) {
+      // Season page with direct episode links (auto-fetch up to 5 ?epp= pages = 100 eps)
+      const seasonData = await fetchSeasonWithPagination(detailUrl, data, 5);
       seasons.push({
         seasonNumber: 1,
-        episodes: episodeLinks.map(ep => ({
-          episodeNumber: ep.episodeNumber,
-          id: ep.slug,
-          url: ep.url,
-        })),
+        seasonTitle: title,
+        seasonUrl: seasonData.seasonUrl,
+        hasMoreEpisodes: seasonData.hasMoreEpisodes,
+        nextEppPage: seasonData.nextEppPage,
+        episodes: seasonData.episodes,
       });
     } else if (seasonCards.length > 0) {
-      // We're on a series page - fetch the first season to get episodes
-      try {
-        const firstSeason = seasonCards[0];
-        const { data: seasonData } = await axios.get(firstSeason.url, { headers: DEFAULT_HEADERS, timeout: 15000 });
-        const $s = load(seasonData);
-        const eps = [];
+      // Series page listing season cards — fetch up to 6 seasons in parallel
+      const autoPagesPerSeason = seasonCards.length === 1 ? 5 : 2;
+      const cardsToFetch = seasonCards.slice(0, 6);
+      const fetchedSeasons = await Promise.allSettled(
+        cardsToFetch.map(sc => fetchSeasonWithPagination(sc.url, null, autoPagesPerSeason))
+      );
 
-        $s('a').each((i, el) => {
-          const href = $s(el).attr('href') || '';
-          if (href.includes('/episodes/') && href !== `${BASE_URL}/episodes/`) {
-            const text = $s(el).text().trim();
-            if (text.length > 5 && !text.includes('مشاهدة الحلقة')) {
-              const epMatch = href.match(/\/episodes\/([^/]+)\/?$/);
-              if (epMatch && !eps.find(e => e.id === epMatch[1])) {
-                let epNum = null;
-                const numMatch = text.match(/الحلقة\s*(\d+)/);
-                if (numMatch) epNum = parseInt(numMatch[1], 10);
-                if (!epNum) {
-                  const slugNum = epMatch[1].match(/ep-?(\d+)/);
-                  if (slugNum) epNum = parseInt(slugNum[1], 10);
-                }
-                eps.push({
-                  episodeNumber: epNum || (eps.length + 1),
-                  id: epMatch[1],
-                  url: href,
-                });
-              }
-            }
-          }
-        });
-
-        eps.sort((a, b) => a.episodeNumber - b.episodeNumber);
-        seasons.push({ seasonNumber: 1, episodes: eps });
-
-        // If there are multiple season cards, add them as additional seasons
-        for (let si = 1; si < seasonCards.length; si++) {
+      fetchedSeasons.forEach((res, idx) => {
+        const sc = cardsToFetch[idx];
+        if (res.status === 'fulfilled') {
           seasons.push({
-            seasonNumber: si + 1,
-            seasonTitle: seasonCards[si].title,
-            seasonUrl: seasonCards[si].url,
-            episodes: [], // Loaded on demand
+            seasonNumber: idx + 1,
+            seasonTitle: sc.title || `الموسم ${idx + 1}`,
+            seasonUrl: res.value.seasonUrl,
+            hasMoreEpisodes: res.value.hasMoreEpisodes,
+            nextEppPage: res.value.nextEppPage,
+            episodes: res.value.episodes,
+          });
+        } else {
+          seasons.push({
+            seasonNumber: idx + 1,
+            seasonTitle: sc.title || `الموسم ${idx + 1}`,
+            seasonUrl: sc.url,
+            hasMoreEpisodes: true,
+            nextEppPage: 1,
+            episodes: [],
           });
         }
-      } catch (e) {
-        console.error('Failed to load season episodes:', e.message);
+      });
+
+      // Any additional seasons beyond 6 can be loaded on demand
+      for (let si = 6; si < seasonCards.length; si++) {
+        seasons.push({
+          seasonNumber: si + 1,
+          seasonTitle: seasonCards[si].title || `الموسم ${si + 1}`,
+          seasonUrl: seasonCards[si].url,
+          hasMoreEpisodes: true,
+          nextEppPage: 1,
+          episodes: [],
+        });
       }
+    } else if (matchedPrefix === 'anime' || $('iframe').length > 0 || $('.buttosn, [data-serv]').length > 0) {
+      // Movie / single-video page (/anime/...)
+      isMovie = true;
+      seasons.push({
+        seasonNumber: 1,
+        seasonTitle: 'الفيلم',
+        seasonUrl: detailUrl,
+        hasMoreEpisodes: false,
+        nextEppPage: null,
+        episodes: [{
+          episodeNumber: 1,
+          id: cleanSlug,
+          title,
+          url: detailUrl,
+          isMovie: true,
+        }],
+      });
     }
 
     const result = {
-      id: slug,
+      id: cleanSlug,
       title,
       poster,
       backdrop: poster,
       overview,
       type: 'anime',
+      isMovie,
+      animeType: info.type || (isMovie ? 'Movie' : 'TV'),
       genres,
       rating: info.type || null,
       year: info.year || null,
+      releaseDate: info.year || info.type || '',
       studio: info.studio || null,
       status: info.status || null,
       seasons,
     };
 
-    detailsCache.set(slug, { data: result, timestamp: Date.now() });
+    detailsCache.set(cleanSlug, { data: result, timestamp: Date.now() });
     return result;
   } catch (err) {
     console.error('Details Error:', err.message);
@@ -426,116 +751,171 @@ export async function getDetails(slug) {
 // ==========================================
 // PUBLIC API: resolveLauncherStream
 // ==========================================
+function labelServerName(embedUrl, rawBtnName = '', index = 0) {
+  const lowerUrl = embedUrl.toLowerCase();
+  if (lowerUrl.includes('share4max.com/e/')) return 'Leech';
+  if (lowerUrl.includes('share4max')) return 'Share4Max';
+  if (lowerUrl.includes('leech.megamax')) return 'Leech';
+  if (lowerUrl.includes('megamax')) return 'MegaMax';
+  if (lowerUrl.includes('mega.nz')) return 'Mega';
+  if (lowerUrl.includes('dood')) return 'DoodStream';
+  if (lowerUrl.includes('videa')) return 'Videa';
+  if (lowerUrl.includes('voe')) return 'Voe';
+  if (lowerUrl.includes('ok.ru')) return 'OK.ru';
+  if (lowerUrl.includes('turbo')) return 'TurboViplay';
+  if (lowerUrl.includes('mp4upload')) return 'MP4Upload';
+  if (lowerUrl.includes('uqload')) return 'Uqload';
+  if (lowerUrl.includes('streamwish') || lowerUrl.includes('filemoon')) return 'StreamWish';
+  if (rawBtnName) return rawBtnName;
+  return `Server ${index + 1}`;
+}
+
 export async function resolveLauncherStream({ id, episode }) {
-  // `episode` is the slug from getDetails (e.g. "naruto-الحلقة-01")
-  let url;
-  if (episode && typeof episode === 'string' && episode.includes('-')) {
-    url = `${BASE_URL}/episodes/${episode}/`;
-  } else {
-    // Fallback: try to construct from id and episode number
-    url = `${BASE_URL}/episodes/${id}-ep-${episode}/`;
+  const candidateUrls = [];
+  if (episode && typeof episode === 'string' && !/^\d+$/.test(episode)) {
+    const encEp = encodeSlug(episode);
+    candidateUrls.push(
+      `${BASE_URL}/episodes/${encEp}/`,
+      `${BASE_URL}/episodesDubbed/${encEp}/`,
+      `${BASE_URL}/anime/${encEp}/`
+    );
+  } else if (id) {
+    const encId = encodeSlug(id);
+    if (episode) {
+      candidateUrls.push(
+        `${BASE_URL}/episodes/${encId}-ep-${episode}/`,
+        `${BASE_URL}/episodesDubbed/${encId}-ep-${episode}/`
+      );
+    }
+    candidateUrls.push(
+      `${BASE_URL}/anime/${encId}/`,
+      `${BASE_URL}/episodes/${encId}/`
+    );
   }
 
-  const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
-  const $ = load(data);
-
-  // 1. Collect the default iframe
-  const iframes = [];
-  $('iframe').each((i, el) => {
-    const src = $(el).attr('src');
-    if (src && src.startsWith('http')) {
-      iframes.push(src);
-    }
-  });
-
-  // 2. Collect server buttons with data attributes
-  const serverButtons = [];
-  $('.buttosn, [data-serv]').each((i, el) => {
-    const name = $(el).text().trim();
-    const frameserver = ($(el).attr('data-frameserver') || '').replace(/["']/g, '');
-    const serv = $(el).attr('data-serv') || '';
-    if (frameserver && name) {
-      serverButtons.push({ name, frameserver, serv });
-    }
-  });
-
-  // 3. Try to resolve additional servers via AJAX
-  const ajaxUrl = `${BASE_URL}/wp-admin/admin-ajax.php`;
-  for (const btn of serverButtons) {
+  let data = null;
+  let pageUrl = '';
+  for (const url of candidateUrls) {
     try {
-      const params = new URLSearchParams();
-      params.append('action', 'codecanal_ajax_request');
-      params.append('_server_code_', btn.frameserver);
-      params.append('frameserver', btn.frameserver);
-      params.append('serv', btn.serv);
-      params.append('is_film', '0');
-
-      const { data: ajaxData } = await axios.post(ajaxUrl, params.toString(), {
-        headers: {
-          ...DEFAULT_HEADERS,
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          'X-Requested-With': 'XMLHttpRequest',
-          'Referer': url,
-        },
-        timeout: 10000,
-      });
-
-      if (ajaxData && typeof ajaxData === 'string' && ajaxData.includes('http')) {
-        const $a = load(ajaxData);
-        const iframeSrc = $a('iframe').attr('src');
-        if (iframeSrc && !iframes.includes(iframeSrc)) {
-          iframes.push(iframeSrc);
-        }
-      }
+      const resp = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
+      data = resp.data;
+      pageUrl = url;
+      break;
     } catch (e) {
-      // AJAX failed for this server, skip
+      if (e.response?.status !== 404) throw e;
     }
   }
 
-  // 4. Also try to construct direct embed URLs from frameserver codes
-  for (const btn of serverButtons) {
-    if (btn.frameserver && !iframes.some(u => u.includes(btn.frameserver))) {
-      // Common embed pattern for share4max
-      if (btn.name.toLowerCase().includes('megamax') || btn.name.toLowerCase().includes('share')) {
-        const embedUrl = `https://share4max.com/iframe/${btn.frameserver}`;
-        if (!iframes.includes(embedUrl)) iframes.push(embedUrl);
-      }
-      // Videa pattern
-      if (btn.name.toLowerCase().includes('videa')) {
-        const embedUrl = `https://videa.hu/player?v=${btn.frameserver}`;
-        if (!iframes.includes(embedUrl)) iframes.push(embedUrl);
-      }
-      // Turboviplay
-      if (btn.name.toLowerCase().includes('turbo')) {
-        const embedUrl = `https://turboviplay.com/video/${btn.frameserver}`;
-        if (!iframes.includes(embedUrl)) iframes.push(embedUrl);
-      }
-      // Okru
-      if (btn.name.toLowerCase().includes('okru') || btn.name.toLowerCase().includes('ok.ru')) {
-        const embedUrl = `https://ok.ru/videoembed/${btn.frameserver}`;
-        if (!iframes.includes(embedUrl)) iframes.push(embedUrl);
-      }
-    }
-  }
+  if (!data) throw new Error('Episode page not found');
 
-  const unique = [...new Set(iframes)];
+  const $ = load(data);
+  const serverEntries = []; // { name, url }
+  const seenUrls = new Set();
 
-  if (!unique.length) throw new Error('No compatible servers');
+  const addServer = (rawUrl, btnName = '') => {
+    const norm = normalizeEmbedUrl(rawUrl);
+    if (!norm || seenUrls.has(norm)) return;
+    seenUrls.add(norm);
+    serverEntries.push({
+      name: labelServerName(norm, btnName, serverEntries.length),
+      url: norm,
+      quality: 'Auto',
+    });
+  };
 
-  // Format into structured server list
-  const servers = unique.map((embedUrl, i) => {
-    let name = 'Server ' + (i + 1);
-    if (embedUrl.includes('share4max')) name = 'Share4Max';
-    else if (embedUrl.includes('mega')) name = 'Mega';
-    else if (embedUrl.includes('dood')) name = 'DoodStream';
-    else if (embedUrl.includes('videa')) name = 'Videa';
-    else if (embedUrl.includes('voe')) name = 'Voe';
-    else if (embedUrl.includes('ok.ru')) name = 'OK.ru';
-    else if (embedUrl.includes('turbo')) name = 'TurboViplay';
-    else if (embedUrl.includes('mp4upload')) name = 'MP4Upload';
-
-    return { name, url: embedUrl, quality: 'Auto' };
+  // 1. Collect default iframe(s) on the page
+  $('iframe').each((i, el) => {
+    addServer($(el).attr('src'));
   });
 
-  return { masterUrl: servers[0].url, isEmbed: true, servers, subtitles: [] };
+  // 2. Collect all server buttons (.buttosn, [data-serv], [data-frameserver])
+  const ajaxButtons = [];
+  const legacyButtons = [];
+
+  $('.buttosn, [data-serv], [data-frameserver]').each((i, el) => {
+    const name = $(el).text().trim();
+    const post = $(el).attr('data-post') || '';
+    const serverId = $(el).attr('data-server-id') || '';
+    const serv = $(el).attr('data-serv') || '';
+    const isFilm = $(el).attr('data-is_film') || '';
+    const frameserver = $(el).attr('data-frameserver') || '';
+
+    // Movie pages put the full <iframe src="..."> directly in data-frameserver!
+    if (frameserver && frameserver.includes('<iframe')) {
+      const $f = load(frameserver);
+      const src = $f('iframe').attr('src');
+      if (src) addServer(src, name);
+      return;
+    }
+
+    // New episode pages use GET admin-ajax.php?action=codecanal_ajax_request&post=...&server_id=...&serv=...
+    if (post && (serverId || serv)) {
+      ajaxButtons.push({ name, post, serverId, serv, isFilm });
+    } else if (frameserver && name) {
+      legacyButtons.push({ name, frameserver: frameserver.replace(/["']/g, ''), serv });
+    }
+  });
+
+  // 3. Resolve all AJAX server buttons in PARALLEL for fast loading
+  if (ajaxButtons.length > 0) {
+    const ajaxUrl = `${BASE_URL}/wp-admin/admin-ajax.php`;
+    const settled = await Promise.allSettled(
+      ajaxButtons.map(async (btn) => {
+        const { data: ajaxData } = await axios.get(ajaxUrl, {
+          params: {
+            action: 'codecanal_ajax_request',
+            post: btn.post,
+            server_id: btn.serverId,
+            is_film: btn.isFilm,
+            serv: btn.serv,
+          },
+          headers: {
+            ...DEFAULT_HEADERS,
+            'X-Requested-With': 'XMLHttpRequest',
+            'Referer': pageUrl,
+          },
+          timeout: 8000,
+        });
+
+        if (ajaxData && typeof ajaxData === 'string') {
+          const $a = load(ajaxData);
+          const iframeSrc = $a('iframe').attr('src');
+          if (iframeSrc) return { src: iframeSrc, name: btn.name };
+          // Fallback regex for raw URL in response
+          const urlMatch = ajaxData.match(/(?:https?:)?\/\/[^\s"'<>]+/);
+          if (urlMatch) return { src: urlMatch[0], name: btn.name };
+        }
+        return null;
+      })
+    );
+
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value?.src) {
+        addServer(res.value.src, res.value.name);
+      }
+    }
+  }
+
+  // 4. Legacy frameserver code patterns (fallback if any older pages still use raw IDs)
+  for (const btn of legacyButtons) {
+    const lower = btn.name.toLowerCase();
+    if (lower.includes('megamax') || lower.includes('share')) {
+      addServer(`https://share4max.com/iframe/${btn.frameserver}`, btn.name);
+    } else if (lower.includes('videa')) {
+      addServer(`https://videa.hu/player?v=${btn.frameserver}`, btn.name);
+    } else if (lower.includes('turbo')) {
+      addServer(`https://turboviplay.com/video/${btn.frameserver}`, btn.name);
+    } else if (lower.includes('okru') || lower.includes('ok.ru')) {
+      addServer(`https://ok.ru/videoembed/${btn.frameserver}`, btn.name);
+    }
+  }
+
+  if (serverEntries.length === 0) throw new Error('No compatible servers');
+
+  return {
+    masterUrl: serverEntries[0].url,
+    isEmbed: true,
+    servers: serverEntries,
+    subtitles: [],
+  };
 }

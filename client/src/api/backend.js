@@ -79,7 +79,7 @@ export const logoutUser = async () => {
   localStorage.removeItem('lunar_token');
   try {
     await request('/auth/logout', { method: 'POST' });
-  } catch (e) {
+  } catch {
     // Ignore logout error if token was already invalid
   }
 };
@@ -96,7 +96,7 @@ export const addToWatchlist = (item) =>
   });
 
 export const removeFromWatchlist = (animeId, removeHistory = false) => 
-  request(`/watchlist/${animeId}${removeHistory ? '?history=true' : ''}`, {
+  request(`/watchlist/${encodeURIComponent(animeId)}${removeHistory ? '?history=true' : ''}`, {
     method: 'DELETE'
   });
 
@@ -107,12 +107,12 @@ export const reorderWatchlist = (orderedIds) =>
   });
 
 export const toggleWatched = (animeId) => 
-  request(`/watchlist/toggle-watched/${animeId}`, {
+  request(`/watchlist/toggle-watched/${encodeURIComponent(animeId)}`, {
     method: 'PUT'
   });
 
 export const updateWatchProgress = (animeId, lastSeason, lastEpisode, metadata = {}) => 
-  request(`/watchlist/progress/${animeId}`, {
+  request(`/watchlist/progress/${encodeURIComponent(animeId)}`, {
     method: 'PUT',
     body: JSON.stringify({ 
       lastSeason, 
@@ -122,7 +122,7 @@ export const updateWatchProgress = (animeId, lastSeason, lastEpisode, metadata =
   });
 
 // Ratings
-export const getUserRating = (animeId) => request(`/ratings/${animeId}`);
+export const getUserRating = (animeId) => request(`/ratings/${encodeURIComponent(animeId)}`);
 
 export const submitRating = (animeId, rating) => 
   request('/ratings', {

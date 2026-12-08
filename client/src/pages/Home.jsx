@@ -53,6 +53,8 @@ export default function Home() {
         } catch (wlErr) {
           console.warn('Watchlist unavailable:', wlErr.message)
         }
+      } else {
+        setContinueWatching([])
       }
     } catch (err) {
       console.error('Failed to load home data:', err)

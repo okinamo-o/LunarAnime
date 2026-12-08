@@ -1,15 +1,17 @@
 import { Link, useNavigate } from 'react-router-dom'
 import { Play, X } from 'lucide-react'
-import { getImageUrl } from '../api/animeClient'
+import { getImageUrl, handleImageError } from '../api/animeClient'
 import './MovieCard.css'
 
 export default function MovieCard({ item, onRemove }) {
   const navigate = useNavigate()
   const title = item.title || item.name
-  const bottomLabel = item.releaseDate || '' 
+  const bottomLabel = item.lastEpisode ? `الحلقة ${item.lastEpisode}` : (item.releaseDate || '')
+  const encodedId = encodeURIComponent(item.id)
+  const watchPath = `/watch/anime/${encodedId}${item.lastEpisode ? `?s=${item.lastSeason || 1}&e=${item.lastEpisode}` : ''}`
 
   const handleCardClick = () => {
-    navigate(`/anime/${item.id}`)
+    navigate(`/anime/${encodedId}`)
   }
 
   const handleRemove = (e) => {
@@ -25,10 +27,11 @@ export default function MovieCard({ item, onRemove }) {
           alt={title}
           className="movie-card__poster"
           loading="lazy"
+          onError={handleImageError}
         />
         <div className="movie-card__overlay">
           <Link
-            to={`/watch/anime/${item.id}`}
+            to={watchPath}
             className="movie-card__play-btn"
             onClick={(e) => e.stopPropagation()}
           >
