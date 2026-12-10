@@ -24,5 +24,9 @@
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.4.1"
+  },
+  "overrides": {
+    "css-what": "^8.1.0",
+    "qs": "^6.17.2"
   }
 }

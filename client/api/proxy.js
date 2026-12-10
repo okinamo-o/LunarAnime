@@ -16,31 +16,90 @@ const FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height
 
 const DEAD_IMAGE_HOSTS = ['animelek.top', 'animelek.me', 'animelek.com'];
 
+// Strict allowlist of legitimate anime poster hosts to prevent open-proxy & SSRF abuse
+const ALLOWED_IMAGE_HOSTS = [
+  'shahiid-anime.net',
+  'wp.com',
+  'myanimelist.net',
+  'tmdb.org',
+  'anime4up.rest',
+  'anime4up.cam',
+  'witanime.cyou',
+  'witanime.day',
+];
+
+const SAFE_RASTER_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
+
+function asString(val, maxLen = 500) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
 function sendFallbackImage(res) {
   res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=300, s-maxage=300');
   return res.status(200).send(FALLBACK_SVG);
 }
 
-// Helper to validate URLs to prevent SSRF
-function isValidUrl(urlString) {
+// Comprehensive SSRF & allowlist validator
+export function isAllowedImageUrl(urlString) {
   try {
     const url = new URL(urlString);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    const hostname = url.hostname;
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    if (url.username || url.password) return false;
+    if (url.port && url.port !== '80' && url.port !== '443') return false;
+
+    const rawHost = url.hostname.toLowerCase();
+    const host = rawHost.replace(/^\[|\]$/g, '');
+
+    // Reject IP literals (IPv4, IPv6, decimal/octal/hex IPs) & internal hostnames
     if (
-      hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' ||
-      hostname.startsWith('10.') || hostname.startsWith('192.168.') ||
-      hostname.startsWith('169.254.') || hostname.endsWith('.internal') || hostname.endsWith('.local')
-    ) return false;
-    return true;
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.includes(':') || // IPv6 literal
+      /^\d+$/.test(host) || // single-integer IPv4
+      /^0x[0-9a-f]+$/i.test(host) || // hex IPv4
+      /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) // dotted IPv4 literal
+    ) {
+      return false;
+    }
+
+    return ALLOWED_IMAGE_HOSTS.some(allowed => host === allowed || host.endsWith(`.${allowed}`));
   } catch {
     return false;
   }
 }
 
 export default async function handler(req, res) {
-  const { action, q, id, episode, category, slug, page, url: targetUrl } = req.query;
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  if (req.method && req.method !== 'GET') {
+    res.setHeader('Allow', 'GET');
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  const action = asString(req.query?.action, 40);
+  const q = asString(req.query?.q, 200);
+  const id = asString(req.query?.id, 300);
+  const episode = asString(req.query?.episode, 300);
+  const category = asString(req.query?.category, 80);
+  const slug = asString(req.query?.slug, 150);
+  const targetUrl = asString(req.query?.url, 1000);
+  const pageNum = Math.min(500, Math.max(1, parseInt(asString(req.query?.page, 10), 10) || 1));
 
   try {
     let result;
@@ -53,68 +112,79 @@ export default async function handler(req, res) {
         result = await scrapers.fetchLatestEpisodes();
         break;
       case 'popular':
-        result = await scrapers.fetchPopular(Number(page) || 1);
+        result = await scrapers.fetchPopular(pageNum);
         break;
       case 'search':
-        result = await scrapers.search(q, Number(page) || 1);
+        result = await scrapers.search(q, pageNum);
         break;
       case 'details':
+        if (!id) return res.status(400).json({ error: 'Missing id' });
         result = await scrapers.getDetails(id);
         break;
       case 'season-episodes':
-        result = await scrapers.fetchSeasonEpisodes(targetUrl || id, Number(page) || 1);
+        result = await scrapers.fetchSeasonEpisodes(targetUrl || id, pageNum);
         break;
       case 'discover':
-        result = await scrapers.discover(category, slug, Number(page) || 1);
+        result = await scrapers.discover(category, slug, pageNum);
         break;
       case 'launcher':
+        if (!id && !episode) return res.status(400).json({ error: 'Missing episode parameters' });
         result = await scrapers.resolveLauncherStream({ id, episode });
         break;
       case 'image': {
         if (!targetUrl) return sendFallbackImage(res);
-        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
         try {
           const parsedHost = new URL(targetUrl).hostname.toLowerCase();
           if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
             return sendFallbackImage(res);
           }
+        } catch {
+          return sendFallbackImage(res);
+        }
+
+        if (!isAllowedImageUrl(targetUrl)) {
+          return res.status(403).json({ error: 'Forbidden image host' });
+        }
+
+        try {
           const imgRes = await axios.get(targetUrl, {
             responseType: 'arraybuffer',
             timeout: 8000,
+            maxContentLength: MAX_IMAGE_BYTES,
+            maxBodyLength: MAX_IMAGE_BYTES,
+            maxRedirects: 2,
+            beforeRedirect: (options) => {
+              const redirectUrl = options.href || `${options.protocol}//${options.hostname}${options.path || ''}`;
+              if (!isAllowedImageUrl(redirectUrl)) {
+                throw new Error('Blocked unsafe redirect target');
+              }
+            },
             headers: {
               'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
               'Referer': 'https://shahiid-anime.net/',
-              'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+              'Accept': 'image/avif,image/webp,image/apng,image/png,image/jpeg,*/*;q=0.5'
             }
           });
-          const contentType = imgRes.headers['content-type'] || '';
-          if (!contentType.startsWith('image/')) {
+
+          const rawContentType = (imgRes.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+          // Explicitly block image/svg+xml from upstream to prevent stored/proxied SVG XSS
+          if (!SAFE_RASTER_IMAGE_TYPES.has(rawContentType)) {
             return sendFallbackImage(res);
           }
-          res.setHeader('Content-Type', contentType);
+
+          res.setHeader('Content-Type', rawContentType);
+          res.setHeader('Content-Security-Policy', "default-src 'none'");
           res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=86400');
           return res.status(200).send(Buffer.from(imgRes.data));
         } catch (imgErr) {
-          console.warn(`[Vercel Proxy] Image fallback for ${targetUrl}:`, imgErr.message);
+          console.warn('[Vercel Proxy] Image fallback:', imgErr.message);
           return sendFallbackImage(res);
         }
-      }
-      case 'subtitle': {
-        if (!targetUrl) return res.status(400).json({ error: 'Missing url' });
-        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
-        const subRes = await axios.get(targetUrl, {
-          timeout: 10000,
-          headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-        res.setHeader('Content-Type', 'text/vtt');
-        res.setHeader('Cache-Control', 'public, max-age=3600');
-        return res.send(subRes.data);
       }
       default:
         return res.status(400).json({ error: 'Invalid action' });
     }
 
-    // Set CDN caching depending on the action to massively improve speed
     if (['trending', 'popular', 'latest-episodes'].includes(action)) {
       res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate=7200');
     } else if (['details', 'season-episodes', 'discover', 'search'].includes(action)) {
@@ -126,6 +196,6 @@ export default async function handler(req, res) {
     res.status(200).json(result);
   } catch (err) {
     console.error(`[Vercel Proxy] Error (${action}):`, err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Request failed' });
   }
 }

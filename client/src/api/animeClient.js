@@ -4,8 +4,21 @@ export const FALLBACK_POSTER = `data:image/svg+xml;charset=utf-8,${encodeURIComp
   `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1a1a2e"/><stop offset="100%" stop-color="#0f0f1a"/></linearGradient></defs><rect width="400" height="600" fill="url(#bg)"/><text x="200" y="290" fill="#6c6c8a" font-family="sans-serif" font-size="48" text-anchor="middle">🌙</text><text x="200" y="340" fill="#8e8ea8" font-family="sans-serif" font-size="18" text-anchor="middle">LunarAnime</text></svg>`
 )}`;
 
+export const isSafeHttpUrl = (url) => {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url.trim());
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+};
+
 export const getImageUrl = (path) => {
-  if (!path || path.includes('default.png') || path.includes('default.jpg')) {
+  if (!path || typeof path !== 'string' || path.includes('default.png') || path.includes('default.jpg')) {
+    return FALLBACK_POSTER;
+  }
+  if (!isSafeHttpUrl(path)) {
     return FALLBACK_POSTER;
   }
   // Dead legacy domains (animelek is offline and causes 500 timeout errors)

@@ -17,6 +17,29 @@ const detailsCache = new Map();
 const popularCache = new Map();
 let _homeCache = { data: null, timestamp: 0 };
 const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+const MAX_DETAILS_CACHE = 200;
+const MAX_POPULAR_CACHE = 50;
+const MAX_HTML_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function setBoundedCache(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key);
+  while (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
+function fetchHtml(url, extraConfig = {}) {
+  return axios.get(url, {
+    headers: DEFAULT_HEADERS,
+    timeout: 15000,
+    maxContentLength: MAX_HTML_BYTES,
+    maxBodyLength: MAX_HTML_BYTES,
+    ...extraConfig,
+  });
+}
 
 // ==========================================
 // HELPERS
@@ -184,7 +207,7 @@ async function _fetchHomePage() {
   if (_homeCache.data && (now - _homeCache.timestamp) < CACHE_TTL) {
     return _homeCache.data;
   }
-  const { data } = await axios.get(BASE_URL, { headers: DEFAULT_HEADERS, timeout: 15000 });
+  const { data } = await fetchHtml(BASE_URL);
   const parsed = {
     slider: parseHomeSlider(data),
     cards: parseCardGrid(data),
@@ -236,9 +259,9 @@ export async function fetchPopular(page = 1) {
 
   try {
     const url = pageNum > 1 ? `${BASE_URL}/series/page/${pageNum}/` : `${BASE_URL}/series/`;
-    const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
+    const { data } = await fetchHtml(url);
     const results = parseCardGrid(data);
-    popularCache.set(pageNum, { data: results, timestamp: now });
+    setBoundedCache(popularCache, pageNum, { data: results, timestamp: now }, MAX_POPULAR_CACHE);
     return results;
   } catch (err) {
     if (err.response?.status === 404 && pageNum > 1) {
@@ -277,13 +300,14 @@ export async function fetchLatestEpisodes() {
 // PUBLIC API: search (paginated)
 // ==========================================
 export async function search(query, page = 1) {
-  if (!query || !String(query).trim()) return [];
-  const pageNum = Math.max(1, Number(page) || 1);
+  if (!query || typeof query !== 'string' || !query.trim()) return [];
+  const cleanQuery = query.trim().slice(0, 200);
+  const pageNum = Math.min(500, Math.max(1, Number(page) || 1));
   try {
     const url = pageNum > 1
-      ? `${BASE_URL}/page/${pageNum}/?s=${encodeURIComponent(query)}`
-      : `${BASE_URL}/?s=${encodeURIComponent(query)}`;
-    const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
+      ? `${BASE_URL}/page/${pageNum}/?s=${encodeURIComponent(cleanQuery)}`
+      : `${BASE_URL}/?s=${encodeURIComponent(cleanQuery)}`;
+    const { data } = await fetchHtml(url);
     return parseCardGrid(data);
   } catch (err) {
     if (err.response?.status === 404 && pageNum > 1) return [];
@@ -296,13 +320,13 @@ export async function search(query, page = 1) {
 // PUBLIC API: discover (by /series-cats/ genre)
 // ==========================================
 export async function discover(category, slugString, page = 1) {
-  if (!slugString) return [];
-  const pageNum = Math.max(1, Number(page) || 1);
+  if (!slugString || typeof slugString !== 'string') return [];
+  const pageNum = Math.min(500, Math.max(1, Number(page) || 1));
   try {
-    const cleanSlug = encodeURIComponent(safeDecode(slugString));
+    const cleanSlug = encodeURIComponent(safeDecode(slugString.slice(0, 150)));
     let url = `${BASE_URL}/series-cats/${cleanSlug}/`;
     if (pageNum > 1) url += `page/${pageNum}/`;
-    const { data } = await axios.get(url, { headers: DEFAULT_HEADERS, timeout: 15000 });
+    const { data } = await fetchHtml(url);
     return parseCardGrid(data);
   } catch (err) {
     if (err.response?.status === 404) return [];
@@ -426,17 +450,32 @@ async function fetchSeasonWithPagination(seasonUrl, initialHtml = null, maxAutoP
 // ==========================================
 // PUBLIC API: fetchSeasonEpisodes (load extra ?epp= pages on demand)
 // ==========================================
+export function validateSeasonUrl(seasonUrl) {
+  if (!seasonUrl || typeof seasonUrl !== 'string') return null;
+  try {
+    const parsed = new URL(seasonUrl);
+    if (parsed.origin !== BASE_URL) return null;
+    if (parsed.username || parsed.password) return null;
+    if (!/^\/(seasons|seasonsDubbed|series|seriesDubbed)\/[^/]+\/?$/.test(parsed.pathname)) {
+      return null;
+    }
+    return `${BASE_URL}${parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchSeasonEpisodes(seasonUrl, startPage = 1) {
-  if (!seasonUrl || typeof seasonUrl !== 'string' || !seasonUrl.startsWith(BASE_URL)) {
+  const cleanUrl = validateSeasonUrl(seasonUrl);
+  if (!cleanUrl) {
     throw new Error('Invalid season URL');
   }
-  const cleanUrl = seasonUrl.split('?')[0];
-  const start = Math.max(1, Number(startPage) || 1);
+  const start = Math.min(500, Math.max(1, Number(startPage) || 1));
   // Fetch up to 3 pages (60 episodes) per load-more click in parallel
   const pages = [start, start + 1, start + 2];
   const results = await Promise.allSettled(
     pages.map(p =>
-      axios.get(p > 1 ? `${cleanUrl}?epp=${p}` : cleanUrl, { headers: DEFAULT_HEADERS, timeout: 12000 })
+      fetchHtml(p > 1 ? `${cleanUrl}?epp=${p}` : cleanUrl, { timeout: 12000 })
         .then(r => ({ page: p, parsed: parseEpisodesFromPage(r.data) }))
     )
   );
@@ -469,10 +508,17 @@ export async function fetchSeasonEpisodes(seasonUrl, startPage = 1) {
 // PUBLIC API: getDetails
 // ==========================================
 export async function getDetails(slug, _depth = 0) {
-  const cleanSlug = safeDecode(slug);
+  if (!slug || typeof slug !== 'string' || slug.length > 300) {
+    throw new Error('Invalid anime slug');
+  }
+  const cleanSlug = safeDecode(slug.trim());
+  if (!cleanSlug || cleanSlug.includes('/') || cleanSlug.includes('\\') || cleanSlug === '.' || cleanSlug === '..') {
+    throw new Error('Invalid anime slug');
+  }
   if (detailsCache.has(cleanSlug)) {
     const cached = detailsCache.get(cleanSlug);
     if (Date.now() - cached.timestamp < CACHE_TTL) return cached.data;
+    detailsCache.delete(cleanSlug);
   }
 
   try {
@@ -740,7 +786,7 @@ export async function getDetails(slug, _depth = 0) {
       seasons,
     };
 
-    detailsCache.set(cleanSlug, { data: result, timestamp: Date.now() });
+    setBoundedCache(detailsCache, cleanSlug, { data: result, timestamp: Date.now() }, MAX_DETAILS_CACHE);
     return result;
   } catch (err) {
     console.error('Details Error:', err.message);
@@ -771,20 +817,22 @@ function labelServerName(embedUrl, rawBtnName = '', index = 0) {
 }
 
 export async function resolveLauncherStream({ id, episode }) {
+  const safeId = typeof id === 'string' ? id.trim().slice(0, 300) : '';
+  const safeEpisode = episode !== undefined && episode !== null ? String(episode).trim().slice(0, 300) : '';
   const candidateUrls = [];
-  if (episode && typeof episode === 'string' && !/^\d+$/.test(episode)) {
-    const encEp = encodeSlug(episode);
+  if (safeEpisode && !/^\d+$/.test(safeEpisode)) {
+    const encEp = encodeSlug(safeEpisode);
     candidateUrls.push(
       `${BASE_URL}/episodes/${encEp}/`,
       `${BASE_URL}/episodesDubbed/${encEp}/`,
       `${BASE_URL}/anime/${encEp}/`
     );
-  } else if (id) {
-    const encId = encodeSlug(id);
-    if (episode) {
+  } else if (safeId) {
+    const encId = encodeSlug(safeId);
+    if (safeEpisode) {
       candidateUrls.push(
-        `${BASE_URL}/episodes/${encId}-ep-${episode}/`,
-        `${BASE_URL}/episodesDubbed/${encId}-ep-${episode}/`
+        `${BASE_URL}/episodes/${encId}-ep-${safeEpisode}/`,
+        `${BASE_URL}/episodesDubbed/${encId}-ep-${safeEpisode}/`
       );
     }
     candidateUrls.push(

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
-import { getDetails, getLauncherStream, getSeasonEpisodes } from '../api/animeClient'
+import { getDetails, getLauncherStream, getSeasonEpisodes, isSafeHttpUrl } from '../api/animeClient'
 import { updateWatchProgress, getWatchlist } from '../api/backend'
 import { useAuth } from '../context/AuthContext'
 import EpisodeBrowser from '../components/EpisodeBrowser'
@@ -180,6 +180,9 @@ export default function Watch() {
     return () => clearTimeout(debounceTimer)
   }, [season, episode, id, user, details, loading, streamData])
 
+  const safeServers = (streamData?.servers || []).filter(s => isSafeHttpUrl(s?.url))
+  const activeStreamUrl = safeServers[activeServer]?.url || (isSafeHttpUrl(streamData?.masterUrl) ? streamData.masterUrl : '')
+
   const title = details?.title || details?.name || 'جاري التحميل...'
   const canonicalId = details?.id || id
 
@@ -306,20 +309,21 @@ export default function Watch() {
             <div className="watch-page__loader" />
             <p>{loading ? 'جاري التحميل...' : 'جاري استخراج السيرفرات القوية...'}</p>
           </div>
-        ) : streamData && (streamData.masterUrl || (streamData.servers && streamData.servers.length > 0)) ? (
+        ) : activeStreamUrl ? (
           <>
             <iframe
-              key={streamData.servers?.[activeServer]?.url || streamData.masterUrl}
-              src={streamData.servers?.[activeServer]?.url || streamData.masterUrl}
+              key={activeStreamUrl}
+              src={activeStreamUrl}
               className="watch-page__player"
               allow="autoplay; encrypted-media; fullscreen"
+              referrerPolicy="no-referrer"
               style={{ border: 0 }}
               title={`مشاهدة ${title}`}
             />
             {/* Server Switching Buttons */}
-            {streamData.servers && streamData.servers.length > 1 && (
+            {safeServers.length > 1 && (
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '1rem', padding: '0 1rem' }}>
-                {streamData.servers.map((srv, i) => (
+                {safeServers.map((srv, i) => (
                   <button
                     key={srv.url || i}
                     className={i === activeServer ? 'btn-primary' : 'btn-secondary'}
@@ -398,13 +402,13 @@ export default function Watch() {
           )}
 
           {/* Download Section */}
-          {streamData?.servers && streamData.servers.length > 0 && (
+          {safeServers.length > 0 && (
             <div className="watch-page__downloads" style={{ marginTop: '2rem', padding: '1.5rem', borderTop: '1px solid rgba(255,255,255,0.1)' }}>
               <h4 style={{ marginBottom: '1rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                 📥 روابط التحميل المباشرة
               </h4>
               <div style={{ display: 'flex', gap: '0.8rem', flexWrap: 'wrap' }}>
-                {streamData.servers.map((srv, i) => (
+                {safeServers.map((srv, i) => (
                   <a
                     key={srv.url || i}
                     href={srv.url.replace('/embed-', '/').replace('.html', '').replace('/e/', '/d/')}

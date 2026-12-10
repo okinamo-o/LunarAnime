@@ -18,6 +18,7 @@ const PORT = process.env.PORT || 5000;
 
 // trust proxy is required for express-rate-limit on Render
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
 
 const allowedOrigins = [
   'http://localhost:5173',
@@ -43,7 +44,9 @@ app.use(cors({
 }));
 
 // Set security HTTP headers
-app.use(helmet());
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' }
+}));
 
 // Body parser
 app.use(express.json({ limit: '10kb' })); // Limit body size
@@ -69,6 +72,15 @@ mongoose.connection.on('reconnected', () => {
   console.log('✅ MongoDB reconnected');
 });
 
+// Global API rate limiter to protect authenticated/DB routes from floods
+const apiLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 120, // 120 requests per minute per IP
+  message: { message: 'Too many requests, please try again later.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // Rate limiter for proxy routes to prevent abuse (SEC-010)
 const proxyLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
@@ -78,6 +90,7 @@ const proxyLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+app.use('/api', apiLimiter);
 app.use('/api/auth', authRoutes);
 app.use('/api/watchlist', watchlistRoutes);
 app.use('/api/ratings', ratingRoutes);

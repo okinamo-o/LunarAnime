@@ -1,50 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const axios = require('axios');
-const { getSubtitleAsVtt } = require('../services/launcherResolver');
 
 let scrapersPromise = import('../services/scrapers.mjs');
 
 async function getScrapers() {
   return await scrapersPromise;
-}
-
-// Helper to validate URLs to prevent SSRF
-function isValidUrl(urlString) {
-  try {
-    const url = new URL(urlString);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    const hostname = url.hostname;
-    if (
-      hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' ||
-      hostname.startsWith('10.') || hostname.startsWith('192.168.') ||
-      hostname.startsWith('169.254.') || hostname.endsWith('.internal') || hostname.endsWith('.local')
-    ) return false;
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-function rewriteManifest(manifest, originalUrl, originalReferer, cookies = '') {
-  const baseUrl = new URL(originalUrl);
-  const baseDir = baseUrl.origin + baseUrl.pathname.split('/').slice(0, -1).join('/');
-
-  return manifest.replace(/^(?![#\s])(.*)/gm, (match) => {
-    let absoluteUrl;
-    try {
-      if (match.startsWith('http')) {
-        absoluteUrl = match;
-      } else if (match.startsWith('/')) {
-        absoluteUrl = baseUrl.origin + match;
-      } else {
-        absoluteUrl = `${baseDir}/${match}`;
-      }
-      return `/api/proxy/vstream?url=${encodeURIComponent(absoluteUrl)}&referer=${encodeURIComponent(originalReferer)}&cookies=${encodeURIComponent(cookies)}`;
-    } catch (err) {
-      return match;
-    }
-  });
 }
 
 const FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600">
@@ -61,17 +22,135 @@ const FALLBACK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height
 
 const DEAD_IMAGE_HOSTS = ['animelek.top', 'animelek.me', 'animelek.com'];
 
+const ALLOWED_IMAGE_HOSTS = [
+  'shahiid-anime.net',
+  'wp.com',
+  'myanimelist.net',
+  'tmdb.org',
+  'anime4up.rest',
+  'anime4up.cam',
+  'witanime.cyou',
+  'witanime.day',
+];
+
+const SAFE_RASTER_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
+
+function asString(val, maxLen = 500) {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
 function sendFallbackImage(res) {
   res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'public, max-age=300');
-  res.setHeader('Access-Control-Allow-Origin', '*');
   return res.status(200).send(FALLBACK_SVG);
+}
+
+function isAllowedImageUrl(urlString) {
+  try {
+    const url = new URL(urlString);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    if (url.username || url.password) return false;
+    if (url.port && url.port !== '80' && url.port !== '443') return false;
+
+    const rawHost = url.hostname.toLowerCase();
+    const host = rawHost.replace(/^\[|\]$/g, '');
+
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host.includes(':') ||
+      /^\d+$/.test(host) ||
+      /^0x[0-9a-f]+$/i.test(host) ||
+      /^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)
+    ) {
+      return false;
+    }
+
+    return ALLOWED_IMAGE_HOSTS.some(allowed => host === allowed || host.endsWith(`.${allowed}`));
+  } catch {
+    return false;
+  }
+}
+
+async function handleImageProxy(targetUrl, res) {
+  if (!targetUrl) return sendFallbackImage(res);
+
+  try {
+    const parsedHost = new URL(targetUrl).hostname.toLowerCase();
+    if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
+      return sendFallbackImage(res);
+    }
+  } catch {
+    return sendFallbackImage(res);
+  }
+
+  if (!isAllowedImageUrl(targetUrl)) {
+    return res.status(403).json({ error: 'Forbidden image host' });
+  }
+
+  try {
+    const imgRes = await axios.get(targetUrl, {
+      responseType: 'arraybuffer',
+      timeout: 8000,
+      maxContentLength: MAX_IMAGE_BYTES,
+      maxBodyLength: MAX_IMAGE_BYTES,
+      maxRedirects: 2,
+      beforeRedirect: (options) => {
+        const redirectUrl = options.href || `${options.protocol}//${options.hostname}${options.path || ''}`;
+        if (!isAllowedImageUrl(redirectUrl)) {
+          throw new Error('Blocked unsafe redirect target');
+        }
+      },
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://shahiid-anime.net/',
+        'Accept': 'image/avif,image/webp,image/apng,image/png,image/jpeg,*/*;q=0.5'
+      }
+    });
+
+    const rawContentType = (imgRes.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (!SAFE_RASTER_IMAGE_TYPES.has(rawContentType)) {
+      return sendFallbackImage(res);
+    }
+
+    res.setHeader('Content-Type', rawContentType);
+    res.setHeader('Content-Security-Policy', "default-src 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.status(200).send(Buffer.from(imgRes.data));
+  } catch (imgErr) {
+    console.warn('[Image Proxy] Fallback:', imgErr.message);
+    return sendFallbackImage(res);
+  }
 }
 
 // Support for Vercel-style ?action=... queries
 router.get('/', async (req, res, next) => {
-  const { action, q, id, episode, category, slug, page, url: targetUrl } = req.query;
+  const action = asString(req.query.action, 40);
   if (!action) return next();
+
+  const q = asString(req.query.q, 200);
+  const id = asString(req.query.id, 300);
+  const episode = asString(req.query.episode, 300);
+  const category = asString(req.query.category, 80);
+  const slug = asString(req.query.slug, 150);
+  const targetUrl = asString(req.query.url, 1000);
+  const pageNum = Math.min(500, Math.max(1, parseInt(asString(req.query.page, 10), 10) || 1));
 
   try {
     const scrapers = await getScrapers();
@@ -84,66 +163,34 @@ router.get('/', async (req, res, next) => {
         result = await scrapers.fetchLatestEpisodes();
         break;
       case 'popular':
-        result = await scrapers.fetchPopular(Number(page) || 1);
+        result = await scrapers.fetchPopular(pageNum);
         break;
       case 'search':
-        result = await scrapers.search(q, Number(page) || 1);
+        result = await scrapers.search(q, pageNum);
         break;
       case 'details':
+        if (!id) return res.status(400).json({ error: 'Missing id' });
         result = await scrapers.getDetails(id);
         break;
       case 'season-episodes':
-        result = await scrapers.fetchSeasonEpisodes(targetUrl || id, Number(page) || 1);
+        result = await scrapers.fetchSeasonEpisodes(targetUrl || id, pageNum);
         break;
       case 'discover':
-        result = await scrapers.discover(category, slug, Number(page) || 1);
+        result = await scrapers.discover(category, slug, pageNum);
         break;
       case 'launcher':
+        if (!id && !episode) return res.status(400).json({ error: 'Missing episode parameters' });
         result = await scrapers.resolveLauncherStream({ id, episode });
         break;
-      case 'image': {
-        if (!targetUrl) return sendFallbackImage(res);
-        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
-        try {
-          const parsedHost = new URL(targetUrl).hostname.toLowerCase();
-          if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
-            return sendFallbackImage(res);
-          }
-          const imgRes = await axios.get(targetUrl, {
-            responseType: 'arraybuffer',
-            timeout: 8000,
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-              'Referer': 'https://shahiid-anime.net/',
-              'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
-            }
-          });
-          const contentType = imgRes.headers['content-type'] || '';
-          if (!contentType.startsWith('image/')) {
-            return sendFallbackImage(res);
-          }
-          res.setHeader('Content-Type', contentType);
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          res.setHeader('Access-Control-Allow-Origin', '*');
-          return res.status(200).send(Buffer.from(imgRes.data));
-        } catch (imgErr) {
-          console.warn(`[Express Proxy] Image fallback for ${targetUrl}:`, imgErr.message);
-          return sendFallbackImage(res);
-        }
-      }
-      case 'subtitle':
-        if (!targetUrl) return res.status(400).json({ error: 'Missing url' });
-        if (!isValidUrl(targetUrl)) return res.status(403).json({ error: 'Invalid or forbidden URL' });
-        const subRes = await axios.get(targetUrl, { timeout: 10000, headers: { 'User-Agent': 'Mozilla/5.0' } });
-        res.setHeader('Content-Type', 'text/vtt');
-        return res.send(subRes.data);
+      case 'image':
+        return handleImageProxy(targetUrl, res);
       default:
         return res.status(400).json({ error: 'Invalid action' });
     }
     res.json(result);
   } catch (err) {
     console.error(`[Express Proxy] Error (${action}):`, err.message);
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Request failed' });
   }
 });
 
@@ -153,7 +200,7 @@ router.get(['/trending', '/anime/trending'], async (req, res) => {
     const scrapers = await getScrapers();
     const results = await scrapers.fetchTrending();
     res.json({ page: 1, results });
-  } catch (error) {
+  } catch {
     res.status(500).json({ error: 'Failed to scrape trending' });
   }
 });
@@ -161,10 +208,11 @@ router.get(['/trending', '/anime/trending'], async (req, res) => {
 // GET /api/proxy/popular/:type
 router.get('/popular/:type', async (req, res) => {
   try {
+    const pageNum = Math.min(500, Math.max(1, parseInt(asString(req.query.page, 10), 10) || 1));
     const scrapers = await getScrapers();
-    const results = await scrapers.fetchPopular();
-    res.json({ page: 1, results });
-  } catch (error) {
+    const results = await scrapers.fetchPopular(pageNum);
+    res.json({ page: pageNum, results });
+  } catch {
     res.status(500).json({ error: 'Failed to scrape popular' });
   }
 });
@@ -172,12 +220,13 @@ router.get('/popular/:type', async (req, res) => {
 // GET /api/proxy/search?q=...
 router.get('/search', async (req, res) => {
   try {
-    const query = req.query.q || '';
+    const query = asString(req.query.q, 200);
     if (!query) return res.json({ page: 1, results: [] });
+    const pageNum = Math.min(500, Math.max(1, parseInt(asString(req.query.page, 10), 10) || 1));
     const scrapers = await getScrapers();
-    const items = await scrapers.search(query);
-    res.json({ page: 1, results: items.slice(0, 25) });
-  } catch (error) {
+    const items = await scrapers.search(query, pageNum);
+    res.json({ page: pageNum, results: items.slice(0, 25) });
+  } catch {
     res.status(500).json({ error: 'Failed to search' });
   }
 });
@@ -185,11 +234,13 @@ router.get('/search', async (req, res) => {
 // GET /api/proxy/details/anime/:id
 router.get(['/details/:type/:id', '/details/anime/:id'], async (req, res) => {
   try {
+    const id = asString(req.params.id, 300);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
     const scrapers = await getScrapers();
-    const details = await scrapers.getDetails(req.params.id);
+    const details = await scrapers.getDetails(id);
     if (!details) return res.status(404).json({ error: 'Not found' });
     res.json(details);
-  } catch (error) {
+  } catch {
     res.status(500).json({ error: 'Failed to scrape details' });
   }
 });
@@ -197,171 +248,36 @@ router.get(['/details/:type/:id', '/details/anime/:id'], async (req, res) => {
 // GET /api/proxy/launcher/anime/:id?season=1&episode=1
 router.get('/launcher/:type/:id', async (req, res) => {
   try {
-    const season = Number(req.query.season) || 1;
-    const episode = Number(req.query.episode) || 1;
+    const id = asString(req.params.id, 300);
+    const episode = asString(req.query.episode, 300) || '1';
     const scrapers = await getScrapers();
-    const data = await scrapers.resolveLauncherStream({ id: req.params.id, season, episode });
+    const data = await scrapers.resolveLauncherStream({ id, episode });
     res.json(data);
-  } catch (error) {
-    res.status(502).json({ error: 'Failed to resolve launcher stream', details: error.message });
+  } catch {
+    res.status(502).json({ error: 'Failed to resolve launcher stream' });
   }
 });
 
-// GET /api/proxy/vstream?url=https://...
-router.get('/vstream', async (req, res) => {
-  const targetUrl = req.query.url;
-  const referer = req.query.referer || targetUrl;
-  const cookies = req.query.cookies || '';
-  const isHtml = req.query.isHtml === 'true';
-
-  if (!targetUrl) return res.status(400).send('Missing URL');
-  if (!isValidUrl(targetUrl)) return res.status(403).send('Invalid or forbidden URL (SSRF Protection)');
-
-  const isManifest = targetUrl.includes('.m3u8');
-  let attempt = 0;
-  const maxAttempts = 2;
-
-  while (attempt < maxAttempts) {
-    try {
-      const baseReferer = new URL(referer).origin + '/';
-      const headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Referer': baseReferer,
-        'Cookie': cookies,
-        'Accept': '*/*',
-        'Accept-Language': 'en-US,en;q=0.9',
-        'Cache-Control': 'no-cache'
-      };
-
-      const response = await axios.get(targetUrl, {
-        responseType: (isManifest || isHtml) ? 'text' : 'stream',
-        headers,
-        timeout: 20000,
-        validateStatus: (status) => status < 400
-      });
-
-      if (response.status >= 400) {
-        throw new Error(`Upstream returned ${response.status}`);
-      }
-
-      const setCookies = response.headers['set-cookie'];
-      const newCookies = setCookies ? setCookies.map(c => c.split(';')[0]).join('; ') : '';
-      const combinedCookies = [cookies, newCookies].filter(Boolean).join('; ');
-
-      res.setHeader('Access-Control-Allow-Origin', '*');
-
-      if (isManifest) {
-        const originalManifest = response.data;
-        const modifiedManifest = rewriteManifest(originalManifest, targetUrl, referer, combinedCookies);
-        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-        res.send(modifiedManifest);
-      } else if (isHtml) {
-        let htmlContent = response.data;
-        const baseTag = `<base href="${new URL(targetUrl).origin}/">`;
-        if (htmlContent.includes('<head>')) {
-          htmlContent = htmlContent.replace('<head>', `<head>\n    ${baseTag}`);
-        } else {
-          htmlContent = baseTag + '\n' + htmlContent;
-        }
-        res.setHeader('Content-Type', 'text/html');
-        if (setCookies) res.setHeader('Set-Cookie', setCookies);
-        res.send(htmlContent);
-      } else {
-        res.setHeader('Content-Type', response.headers['content-type'] || 'video/MP2T');
-        if (response.headers['content-length']) res.setHeader('Content-Length', response.headers['content-length']);
-        if (setCookies) res.setHeader('Set-Cookie', setCookies);
-        response.data.pipe(res);
-      }
-      return;
-    } catch (error) {
-      attempt++;
-      if (attempt >= maxAttempts) {
-        res.status(502).send(`Stream error: ${error.message}`);
-      } else {
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-    }
-  }
-});
-
-// GET /api/proxy/subtitle?url=https://...
-router.get('/subtitle', async (req, res) => {
-  try {
-    const subtitleUrl = req.query.url;
-    if (!subtitleUrl) {
-      return res.status(400).json({ error: 'Missing subtitle URL' });
-    }
-    if (!isValidUrl(subtitleUrl)) {
-      return res.status(403).json({ error: 'Invalid or forbidden URL (SSRF Protection)' });
-    }
-
-    const vtt = await getSubtitleAsVtt(String(subtitleUrl));
-    res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.send(vtt);
-  } catch (error) {
-    console.error('[Subtitle Proxy Error]:', error.message);
-    res.status(502).json({
-      error: 'Failed to load subtitle',
-      details: error.message
-    });
-  }
-});
-
-// Image proxy to bypass hotlink protection
+// Image proxy endpoint
 router.get('/image', async (req, res) => {
-  const imageUrl = req.query.url;
-  if (!imageUrl) return sendFallbackImage(res);
-  if (!isValidUrl(imageUrl)) return res.status(403).send('Invalid or forbidden URL (SSRF Protection)');
-
-  try {
-    const parsedHost = new URL(imageUrl).hostname.toLowerCase();
-    if (DEAD_IMAGE_HOSTS.some(h => parsedHost === h || parsedHost.endsWith(`.${h}`))) {
-      return sendFallbackImage(res);
-    }
-    const response = await axios.get(imageUrl, {
-      responseType: 'arraybuffer',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        'Referer': 'https://shahiid-anime.net/',
-        'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
-      },
-      timeout: 8000
-    });
-
-    const contentType = response.headers['content-type'] || '';
-    if (!contentType.startsWith('image/')) {
-      return sendFallbackImage(res);
-    }
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    return res.status(200).send(Buffer.from(response.data));
-  } catch (err) {
-    console.warn('[Image Proxy] Fallback:', err.message);
-    return sendFallbackImage(res);
-  }
+  const imageUrl = asString(req.query.url, 1000);
+  return handleImageProxy(imageUrl, res);
 });
-
-
 
 // GET /api/proxy/discover/:type
 router.get('/discover/:type', async (req, res) => {
-  const { genre, page = 1 } = req.query;
-  
+  const genre = asString(req.query.genre, 150);
+  const pageNum = Math.min(500, Math.max(1, parseInt(asString(req.query.page, 10), 10) || 1));
+
   try {
     const scrapers = await getScrapers();
-    let items = [];
-    if (genre) {
-      items = await scrapers.discover('anime-genre', genre, Number(page));
-    } else {
-      items = await scrapers.discover('anime-type', 'tv2', Number(page));
-    }
-    
+    const items = genre
+      ? await scrapers.discover('anime-genre', genre, pageNum)
+      : await scrapers.fetchPopular(pageNum);
+
     res.json({ results: items });
   } catch (error) {
-    console.error('[Proxy] Discover Error:', error);
+    console.error('[Proxy] Discover Error:', error.message);
     res.status(500).json({ error: 'Failed to discover' });
   }
 });

@@ -10,6 +10,8 @@ async function getScrapers() {
 }
 
 const LEGACY_POSTER_RE = /animelek|anime4up|witanime/i;
+const MAX_WATCHLIST_ITEMS = 500;
+const MAX_EPISODES_PER_ITEM = 3000;
 
 function safeDecode(str) {
   if (!str) return '';
@@ -29,6 +31,24 @@ function sameAnimeId(a, b) {
 
 function isLegacyPoster(url) {
   return typeof url === 'string' && LEGACY_POSTER_RE.test(url);
+}
+
+function sanitizeText(val, maxLen = 300) {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
+}
+
+function sanitizeHttpUrl(val, maxLen = 1000) {
+  if (typeof val !== 'string' || !val.trim()) return '';
+  const trimmed = val.trim();
+  if (trimmed.length > maxLen) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return trimmed;
+  } catch {
+    return '';
+  }
 }
 
 function buildSearchTerm(item) {
@@ -57,7 +77,6 @@ async function healLegacyPosters(items) {
   let changed = false;
   try {
     const scrapers = await getScrapers();
-    // Heal up to 10 stale items in parallel with a tight 6s overall budget
     const batch = staleItems.slice(0, 10);
     await Promise.race([
       Promise.allSettled(batch.map(async (it) => {
@@ -71,14 +90,13 @@ async function healLegacyPosters(items) {
                          results.find(r => r._category === 'anime' && r.poster) ||
                          results.find(r => r.poster);
             if (best?.poster) {
-              freshPoster = best.poster;
+              freshPoster = sanitizeHttpUrl(best.poster);
             }
           }
           it.posterPath = freshPoster;
           it.backdropPath = freshPoster;
           changed = true;
         } catch {
-          // Clear dead legacy URL so we don't keep hammering dead domains
           it.posterPath = '';
           it.backdropPath = '';
           changed = true;
@@ -92,37 +110,53 @@ async function healLegacyPosters(items) {
   return changed;
 }
 
+function deduplicateItemsById(items) {
+  const uniqueItems = [];
+  const seen = new Set();
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    const key = safeDecode(it.animeId);
+    if (!seen.has(key)) {
+      seen.add(key);
+      uniqueItems.unshift(it);
+    }
+  }
+  return uniqueItems;
+}
+
 // GET /api/watchlist — get user's watchlist
 router.get('/', protect, async (req, res) => {
   try {
     let watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) return res.json([]);
-    
+
     // Self-healing: Deduplicate by title to fix older corrupted items with episode-slugs
     let changed = false;
     const uniqueItems = [];
     const seenTitles = new Map();
-    
+
     for (let i = watchlist.items.length - 1; i >= 0; i--) {
       const it = watchlist.items[i];
       const normTitle = (it.title || '').trim().toLowerCase();
-      
+
       if (!seenTitles.has(normTitle)) {
         seenTitles.set(normTitle, it);
         uniqueItems.unshift(it);
       } else {
-        // Merge watch history
         const existing = seenTitles.get(normTitle);
-        const allEps = [...new Set([...(existing.watchedEpisodesList || []), ...(it.watchedEpisodesList || [])])].map(Number).filter(Number.isFinite).sort((a,b)=>a-b);
+        const allEps = [...new Set([...(existing.watchedEpisodesList || []), ...(it.watchedEpisodesList || [])])]
+          .map(Number)
+          .filter(Number.isFinite)
+          .sort((a, b) => a - b)
+          .slice(-MAX_EPISODES_PER_ITEM);
         existing.watchedEpisodesList = allEps;
         if (it.lastEpisode && (!existing.lastEpisode || it.lastEpisode > existing.lastEpisode)) {
-            existing.lastEpisode = it.lastEpisode;
+          existing.lastEpisode = it.lastEpisode;
         }
         if (it.isSaved) existing.isSaved = true;
-        // Prefer non-legacy poster if existing has a dead legacy poster
         if (isLegacyPoster(existing.posterPath) && it.posterPath && !isLegacyPoster(it.posterPath)) {
-            existing.posterPath = it.posterPath;
-            existing.backdropPath = it.backdropPath || it.posterPath;
+          existing.posterPath = sanitizeHttpUrl(it.posterPath);
+          existing.backdropPath = sanitizeHttpUrl(it.backdropPath || it.posterPath);
         }
         changed = true;
       }
@@ -132,7 +166,6 @@ router.get('/', protect, async (req, res) => {
       watchlist.items = uniqueItems;
     }
 
-    // Self-heal stale animelek/anime4up/witanime poster URLs to fresh shahiid-anime posters
     const postersHealed = await healLegacyPosters(watchlist.items);
     if (changed || postersHealed) {
       await watchlist.save();
@@ -140,214 +173,244 @@ router.get('/', protect, async (req, res) => {
 
     res.json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist GET Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
 // POST /api/watchlist — add item
 router.post('/', protect, async (req, res) => {
-  const { animeId, title, posterPath, backdropPath, voteAverage, releaseDate } = req.body;
+  const { animeId, title, posterPath, backdropPath, voteAverage, releaseDate } = req.body || {};
   try {
+    const rawId = sanitizeText(animeId, 300);
+    const cleanTitle = sanitizeText(title, 300);
+    if (!rawId || !cleanTitle) {
+      return res.status(400).json({ message: 'Invalid anime data' });
+    }
+
+    const cleanId = safeDecode(rawId);
+    const safePoster = sanitizeHttpUrl(posterPath);
+    const safeBackdrop = sanitizeHttpUrl(backdropPath) || safePoster;
+    const safeVote = typeof voteAverage === 'number' && Number.isFinite(voteAverage)
+      ? Math.min(10, Math.max(0, voteAverage))
+      : 0;
+    const safeRelease = sanitizeText(releaseDate, 50);
+
     let watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) {
       watchlist = new Watchlist({ userId: req.user._id, items: [] });
     }
-    const cleanId = safeDecode(animeId);
+
     const existingItem = watchlist.items.find(i => sameAnimeId(i.animeId, cleanId));
-    
+
     if (existingItem) {
       if (existingItem.isSaved) {
         return res.status(400).json({ message: 'Already in watchlist' });
-      } else {
-        existingItem.isSaved = true;
-        if (posterPath && !isLegacyPoster(posterPath)) existingItem.posterPath = posterPath;
-        if (backdropPath && !isLegacyPoster(backdropPath)) existingItem.backdropPath = backdropPath;
       }
+      existingItem.isSaved = true;
+      if (safePoster && !isLegacyPoster(safePoster)) existingItem.posterPath = safePoster;
+      if (safeBackdrop && !isLegacyPoster(safeBackdrop)) existingItem.backdropPath = safeBackdrop;
     } else {
+      if (watchlist.items.length >= MAX_WATCHLIST_ITEMS) {
+        return res.status(400).json({ message: 'Watchlist limit reached' });
+      }
       watchlist.items.push({
-        animeId: cleanId, mediaType: 'anime', title, posterPath, backdropPath, voteAverage, releaseDate,
+        animeId: cleanId,
+        mediaType: 'anime',
+        title: cleanTitle,
+        posterPath: safePoster,
+        backdropPath: safeBackdrop,
+        voteAverage: safeVote,
+        releaseDate: safeRelease,
         order: watchlist.items.length,
         isSaved: true
       });
     }
 
-    // Deduplicate to fix any race conditions
-    const uniqueItems = [];
-    const seen = new Set();
-    for (let i = watchlist.items.length - 1; i >= 0; i--) {
-      const it = watchlist.items[i];
-      const key = safeDecode(it.animeId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        uniqueItems.unshift(it);
-      }
-    }
-    watchlist.items = uniqueItems;
-
+    watchlist.items = deduplicateItemsById(watchlist.items);
     await watchlist.save();
     res.status(201).json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist POST Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
 // DELETE /api/watchlist/:animeId — remove item
 router.delete('/:animeId', protect, async (req, res) => {
   try {
+    const paramId = sanitizeText(req.params.animeId, 300);
+    if (!paramId) return res.status(400).json({ message: 'Invalid animeId' });
+
     const watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) return res.status(404).json({ message: 'Watchlist not found' });
 
-    const item = watchlist.items.find(i => sameAnimeId(i.animeId, req.params.animeId));
+    const item = watchlist.items.find(i => sameAnimeId(i.animeId, paramId));
     if (item) {
       if (req.query.history === 'true') {
-        // Remove from watch history
         item.watchedEpisodesList = [];
         item.lastEpisode = null;
         item.lastSeason = null;
         item.watched = false;
-        
+
         if (!item.isSaved) {
-          watchlist.items = watchlist.items.filter(i => !sameAnimeId(i.animeId, req.params.animeId));
+          watchlist.items = watchlist.items.filter(i => !sameAnimeId(i.animeId, paramId));
         }
       } else {
-        // Remove from Saved list
         item.isSaved = false;
         if (!item.watchedEpisodesList || item.watchedEpisodesList.length === 0) {
-          watchlist.items = watchlist.items.filter(i => !sameAnimeId(i.animeId, req.params.animeId));
+          watchlist.items = watchlist.items.filter(i => !sameAnimeId(i.animeId, paramId));
         }
       }
 
-      // Deduplicate to fix any race conditions
-      const uniqueItems = [];
-      const seen = new Set();
-      for (let i = watchlist.items.length - 1; i >= 0; i--) {
-        const it = watchlist.items[i];
-        const key = safeDecode(it.animeId);
-        if (!seen.has(key)) {
-          seen.add(key);
-          uniqueItems.unshift(it);
-        }
-      }
-      watchlist.items = uniqueItems;
-
+      watchlist.items = deduplicateItemsById(watchlist.items);
       await watchlist.save();
     }
     res.json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist DELETE Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
-// PUT /api/watchlist/reorder — reorder items (drag-and-drop)
+// PUT /api/watchlist/reorder — reorder items without deleting omitted history entries
 router.put('/reorder', protect, async (req, res) => {
-  const { orderedIds } = req.body;
+  const { orderedIds } = req.body || {};
+  if (!Array.isArray(orderedIds) || orderedIds.length > MAX_WATCHLIST_ITEMS) {
+    return res.status(400).json({ message: 'Invalid orderedIds array' });
+  }
+
   try {
     const watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) return res.status(404).json({ message: 'Watchlist not found' });
 
-    const reordered = orderedIds.map((id, index) => {
-      const item = watchlist.items.id(id);
-      if (item) item.order = index;
-      return item;
-    }).filter(Boolean);
+    const orderMap = new Map();
+    orderedIds.forEach((id, idx) => {
+      if (typeof id === 'string' && !orderMap.has(id)) {
+        orderMap.set(id, idx);
+      }
+    });
 
-    watchlist.items = reordered;
+    let nextOrder = orderMap.size;
+    watchlist.items.forEach((item) => {
+      const subId = item._id?.toString();
+      if (subId && orderMap.has(subId)) {
+        item.order = orderMap.get(subId);
+      } else {
+        item.order = nextOrder++;
+      }
+    });
+
+    watchlist.items.sort((a, b) => (a.order || 0) - (b.order || 0));
     await watchlist.save();
     res.json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist Reorder Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
 // PUT /api/watchlist/toggle-watched/:animeId
 router.put('/toggle-watched/:animeId', protect, async (req, res) => {
   try {
+    const paramId = sanitizeText(req.params.animeId, 300);
+    if (!paramId) return res.status(400).json({ message: 'Invalid animeId' });
+
     const watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) return res.status(404).json({ message: 'Watchlist not found' });
 
-    const item = watchlist.items.find(
-      i => sameAnimeId(i.animeId, req.params.animeId)
-    );
+    const item = watchlist.items.find(i => sameAnimeId(i.animeId, paramId));
     if (!item) return res.status(404).json({ message: 'Item not found' });
 
     item.watched = !item.watched;
     await watchlist.save();
     res.json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist Toggle Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
 // PUT /api/watchlist/progress/:animeId — update last watched progress
 router.put('/progress/:animeId', protect, async (req, res) => {
-  const { lastSeason, lastEpisode, title, posterPath, backdropPath, voteAverage, releaseDate } = req.body;
+  const { lastSeason, lastEpisode, title, posterPath, backdropPath, voteAverage, releaseDate } = req.body || {};
   try {
+    const paramId = sanitizeText(req.params.animeId, 300);
+    if (!paramId) return res.status(400).json({ message: 'Invalid animeId' });
+
     let watchlist = await Watchlist.findOne({ userId: req.user._id });
     if (!watchlist) {
       watchlist = new Watchlist({ userId: req.user._id, items: [] });
     }
 
-    const cleanId = safeDecode(req.params.animeId);
-    let item = watchlist.items.find(
-      i => sameAnimeId(i.animeId, cleanId)
-    );
-    
+    const cleanId = safeDecode(paramId);
+    const cleanTitle = sanitizeText(title, 300);
+    const safePoster = sanitizeHttpUrl(posterPath);
+    const safeBackdrop = sanitizeHttpUrl(backdropPath) || safePoster;
+    const safeVote = typeof voteAverage === 'number' && Number.isFinite(voteAverage)
+      ? Math.min(10, Math.max(0, voteAverage))
+      : 0;
+    const safeRelease = sanitizeText(releaseDate, 50);
+
+    let item = watchlist.items.find(i => sameAnimeId(i.animeId, cleanId));
+
     if (!item) {
-      // Auto-add if not in list (for watch history only)
-      item = {
+      if (watchlist.items.length >= MAX_WATCHLIST_ITEMS) {
+        // Evict oldest unsaved history item if possible; otherwise cap
+        const unsavedIdx = watchlist.items.findIndex(i => !i.isSaved);
+        if (unsavedIdx !== -1) {
+          watchlist.items.splice(unsavedIdx, 1);
+        } else {
+          return res.status(400).json({ message: 'Watchlist limit reached' });
+        }
+      }
+      watchlist.items.push({
         animeId: cleanId,
         mediaType: 'anime',
-        title: title || 'Unknown Title',
-        posterPath,
-        backdropPath,
-        voteAverage,
-        releaseDate,
+        title: cleanTitle || 'Unknown Title',
+        posterPath: safePoster,
+        backdropPath: safeBackdrop,
+        voteAverage: safeVote,
+        releaseDate: safeRelease,
         order: watchlist.items.length,
-        isSaved: false // Crucial: don't mix into manually saved watchlist!
-      };
-      watchlist.items.push(item);
+        isSaved: false
+      });
       item = watchlist.items[watchlist.items.length - 1];
     }
 
-    if (lastSeason !== undefined) item.lastSeason = lastSeason;
+    if (lastSeason !== undefined) {
+      const sNum = Number(lastSeason);
+      if (Number.isFinite(sNum) && sNum >= 1 && sNum <= 100) {
+        item.lastSeason = Math.floor(sNum);
+      }
+    }
+
     if (lastEpisode !== undefined) {
       const epNum = Number(lastEpisode);
-      item.lastEpisode = epNum;
-      
-      // Initialize if null
-      if (!item.watchedEpisodesList) item.watchedEpisodesList = [];
-      
-      // Deduplicate existing entries (self-healing for any previous bugs)
-      let uniqueEps = [...new Set(item.watchedEpisodesList.map(Number).filter(Number.isFinite))];
-      
-      // Add new episode if not present
-      if (!uniqueEps.includes(epNum)) {
-        uniqueEps.push(epNum);
-      }
-      
-      item.watchedEpisodesList = uniqueEps;
-    }
-    if (title) item.title = title;
-    if (posterPath && !isLegacyPoster(posterPath)) item.posterPath = posterPath;
-    if (backdropPath && !isLegacyPoster(backdropPath)) item.backdropPath = backdropPath;
-    
-    // Deduplicate to fix any race conditions
-    const uniqueItems = [];
-    const seen = new Set();
-    for (let i = watchlist.items.length - 1; i >= 0; i--) {
-      const it = watchlist.items[i];
-      const key = safeDecode(it.animeId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        uniqueItems.unshift(it);
+      if (Number.isFinite(epNum) && epNum >= 0 && epNum <= 20000) {
+        item.lastEpisode = epNum;
+        if (!item.watchedEpisodesList) item.watchedEpisodesList = [];
+        let uniqueEps = [...new Set(item.watchedEpisodesList.map(Number).filter(Number.isFinite))];
+        if (!uniqueEps.includes(epNum)) {
+          uniqueEps.push(epNum);
+        }
+        if (uniqueEps.length > MAX_EPISODES_PER_ITEM) {
+          uniqueEps = uniqueEps.slice(-MAX_EPISODES_PER_ITEM);
+        }
+        item.watchedEpisodesList = uniqueEps;
       }
     }
-    watchlist.items = uniqueItems;
 
+    if (cleanTitle) item.title = cleanTitle;
+    if (safePoster && !isLegacyPoster(safePoster)) item.posterPath = safePoster;
+    if (safeBackdrop && !isLegacyPoster(safeBackdrop)) item.backdropPath = safeBackdrop;
+
+    watchlist.items = deduplicateItemsById(watchlist.items);
     await watchlist.save();
     res.json(watchlist.items);
   } catch (err) {
-    res.status(500).json({ message: 'Server error', error: err.message });
+    console.error('Watchlist Progress Error:', err.message);
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
